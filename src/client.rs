@@ -984,12 +984,14 @@ fn default_http_url_for(flight_url: &str) -> Option<&'static str> {
 /// mistyped URL fails up front instead of on the first HTTP-backed call. The scheme is
 /// matched case-insensitively, the same as for the Flight URL.
 fn validate_http_url(http_url: &str) -> Result<(), GenericError> {
+    // Error messages are often logged, so they never echo `user:password@` userinfo.
+    let shown = crate::tls::redact_userinfo(http_url);
     let parsed =
-        reqwest::Url::parse(http_url).map_err(|e| format!("Invalid HTTP URL `{http_url}`: {e}"))?;
+        reqwest::Url::parse(http_url).map_err(|e| format!("Invalid HTTP URL `{shown}`: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => Ok(()),
         scheme => Err(format!(
-            "HTTP URL `{http_url}` has unsupported scheme `{scheme}`; use https:// (or http:// \
+            "HTTP URL `{shown}` has unsupported scheme `{scheme}`; use https:// (or http:// \
              for an unencrypted connection)"
         )
         .into()),
@@ -2827,6 +2829,17 @@ mod tests {
                 err.to_string().contains("unsupported scheme"),
                 "{http_url}: {err}"
             );
+        }
+        for http_url in [
+            "ftp://alice:s3cret@example.com",
+            "grpc+tls://alice:s3cret@host:443",
+        ] {
+            let result = SpiceClientBuilder::new().http_url(http_url).build().await;
+            let Err(err) = result else {
+                panic!("expected build() to fail");
+            };
+            assert!(!err.to_string().contains("s3cret"), "{err}");
+            assert!(err.to_string().contains("***@"), "{err}");
         }
         for http_url in [
             "https://runtime.example",

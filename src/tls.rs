@@ -243,7 +243,7 @@ pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String
 }
 
 /// The URL with any `user:password@` userinfo masked, for error messages.
-fn redact_userinfo(url: &str) -> String {
+pub(crate) fn redact_userinfo(url: &str) -> String {
     let (prefix, rest) = match url.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), url),
