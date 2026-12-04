@@ -135,7 +135,9 @@ async fn unknown_and_missing_schemes_fail_at_build_without_dialing() {
         };
         let message = err.to_string();
         assert!(
-            message.contains("has no scheme") || message.contains("unsupported scheme"),
+            message.contains("has no scheme")
+                || message.contains("unsupported scheme")
+                || message.contains("invalid scheme"),
             "{url}: {message}"
         );
         assert!(!message.contains(DUMMY_KEY), "{url}: {message}");

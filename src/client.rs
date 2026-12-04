@@ -2835,6 +2835,8 @@ mod tests {
             "grpc+tls://alice:s3cret@host:443",
             "ftp:///alice:s3cret@example.com",
             "alice:s3cret@example.com:443",
+            "alice:s3cret://@example.com:443",
+            "alice:s3cret@host:443/path://target",
         ] {
             let result = SpiceClientBuilder::new().http_url(http_url).build().await;
             let Err(err) = result else {

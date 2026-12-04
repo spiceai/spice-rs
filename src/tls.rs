@@ -220,6 +220,14 @@ pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String
         )
         .into());
     };
+    if !is_valid_scheme(scheme) {
+        // Not printed: text before `://` that is not a scheme may be a credential.
+        return Err(format!(
+            "Flight URL `{}` has an invalid scheme; {supported}",
+            redact_userinfo(url)
+        )
+        .into());
+    }
     let scheme = scheme.to_ascii_lowercase();
     let transport = if TLS_SCHEMES.contains(&scheme.as_str()) {
         FlightTransport::Tls
@@ -242,6 +250,13 @@ pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String
     Ok((transport, format!("{normalized_scheme}://{rest}")))
 }
 
+/// Whether `scheme` has RFC 3986 scheme syntax: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// The URL with any `user:password@` userinfo masked, for error messages.
 ///
 /// Errors are often logged, and a malformed URL (an extra slash, a missing scheme) can
@@ -249,9 +264,11 @@ pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String
 /// scheme up to the last `@` anywhere in the string is masked. This can hide part of a
 /// path that contains `@`, which is acceptable in an error message.
 pub(crate) fn redact_userinfo(url: &str) -> String {
+    // Keep a prefix only when it is a syntactically valid scheme; anything else before
+    // `://` (such as `user:password`) is masked along with the rest.
     let (prefix, rest) = match url.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), url),
+        Some((scheme, rest)) if is_valid_scheme(scheme) => (format!("{scheme}://"), rest),
+        _ => (String::new(), url),
     };
     match rest.rsplit_once('@') {
         Some((_, after)) => format!("{prefix}***@{after}"),
@@ -478,7 +495,9 @@ mod tests {
             ("", "has no scheme"),
             ("example.com:443", "has no scheme"),
             ("localhost:50051", "has no scheme"),
-            ("://example.com", "unsupported scheme"),
+            ("://example.com", "invalid scheme"),
+            ("alice:s3cret://@example.com:443", "invalid scheme"),
+            ("alice:s3cret@host:443/path://target", "invalid scheme"),
             (
                 "grpc+tcp://localhost:50051",
                 "unsupported scheme `grpc+tcp`",
@@ -492,6 +511,18 @@ mod tests {
         ] {
             let err = normalize_flight_url(url).expect_err(url).to_string();
             assert!(err.contains(expected), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_invalid_scheme_errors_do_not_echo_credentials() {
+        for url in [
+            "alice:s3cret://@example.com:443",
+            "alice:s3cret@host:443/path://target",
+            "ftp:///alice:s3cret@example.com",
+        ] {
+            let err = normalize_flight_url(url).expect_err(url).to_string();
+            assert!(!err.contains("s3cret"), "{url}: {err}");
         }
     }
 
@@ -571,6 +602,11 @@ mod tests {
             ),
             ("alice:s3cret@example.com:443", "***@example.com:443"),
             ("https://host/a?u=alice:s3cret@x", "https://***@x"),
+            ("alice:s3cret://@example.com:443", "***@example.com:443"),
+            (
+                "alice:s3cret@host:443/path://target",
+                "***@host:443/path://target",
+            ),
         ] {
             let redacted = redact_userinfo(url);
             assert_eq!(redacted, expected, "{url}");
