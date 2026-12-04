@@ -243,15 +243,18 @@ pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String
 }
 
 /// The URL with any `user:password@` userinfo masked, for error messages.
+///
+/// Errors are often logged, and a malformed URL (an extra slash, a missing scheme) can
+/// put userinfo where a strict parser would not look for it. So everything after the
+/// scheme up to the last `@` anywhere in the string is masked. This can hide part of a
+/// path that contains `@`, which is acceptable in an error message.
 pub(crate) fn redact_userinfo(url: &str) -> String {
     let (prefix, rest) = match url.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), url),
     };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_end);
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{prefix}***@{host}{tail}"),
+    match rest.rsplit_once('@') {
+        Some((_, after)) => format!("{prefix}***@{after}"),
         None => url.to_string(),
     }
 }
@@ -553,15 +556,25 @@ mod tests {
     }
 
     #[test]
-    fn test_redact_userinfo_leaves_plain_urls_alone() {
+    fn test_redact_userinfo() {
         assert_eq!(
-            redact_userinfo("https://flight.spiceai.io:443/a@b"),
-            "https://flight.spiceai.io:443/a@b"
+            redact_userinfo("https://flight.spiceai.io:443/path"),
+            "https://flight.spiceai.io:443/path"
         );
         assert_eq!(redact_userinfo("example.com:443"), "example.com:443");
-        assert_eq!(
-            redact_userinfo("grpc+tls://u:p@host:443"),
-            "grpc+tls://***@host:443"
-        );
+        for (url, expected) in [
+            ("grpc+tls://u:p@host:443", "grpc+tls://***@host:443"),
+            ("ftp:///alice:s3cret@example.com", "ftp://***@example.com"),
+            (
+                "ftp://alice:s3cret@example.com/x",
+                "ftp://***@example.com/x",
+            ),
+            ("alice:s3cret@example.com:443", "***@example.com:443"),
+            ("https://host/a?u=alice:s3cret@x", "https://***@x"),
+        ] {
+            let redacted = redact_userinfo(url);
+            assert_eq!(redacted, expected, "{url}");
+            assert!(!redacted.contains("s3cret"), "{url}");
+        }
     }
 }
