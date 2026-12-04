@@ -980,6 +980,22 @@ fn default_http_url_for(flight_url: &str) -> Option<&'static str> {
     }
 }
 
+/// Rejects an HTTP endpoint whose scheme is not `http` or `https`, at `build()`, so a
+/// mistyped URL fails up front instead of on the first HTTP-backed call. The scheme is
+/// matched case-insensitively, the same as for the Flight URL.
+fn validate_http_url(http_url: &str) -> Result<(), GenericError> {
+    let parsed =
+        reqwest::Url::parse(http_url).map_err(|e| format!("Invalid HTTP URL `{http_url}`: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(()),
+        scheme => Err(format!(
+            "HTTP URL `{http_url}` has unsupported scheme `{scheme}`; use https:// (or http:// \
+             for an unencrypted connection)"
+        )
+        .into()),
+    }
+}
+
 pub struct SpiceClientBuilder {
     api_key: Option<String>,
     credential_file: Option<std::path::PathBuf>,
@@ -1173,6 +1189,10 @@ impl SpiceClientBuilder {
             .http_url
             .clone()
             .or_else(|| default_http_url_for(url).map(ToString::to_string));
+
+        if let Some(http_url) = &http_url {
+            validate_http_url(http_url)?;
+        }
 
         let http_client = if let Some(http_url) = http_url {
             // Built from the shared helper so the API key cannot follow a redirect off the
@@ -2789,6 +2809,65 @@ mod tests {
         ] {
             let http = client.http_client.as_ref().expect("http client");
             assert_eq!(http.base_url(), "http://runtime.example:8090");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_url_with_an_unsupported_scheme_fails_at_build() {
+        for http_url in [
+            "grpc+tls://runtime.example:443",
+            "localhost:8090",
+            "ftp://x",
+        ] {
+            let result = SpiceClientBuilder::new().http_url(http_url).build().await;
+            let Err(err) = result else {
+                panic!("{http_url}: expected build() to fail");
+            };
+            assert!(
+                err.to_string().contains("unsupported scheme"),
+                "{http_url}: {err}"
+            );
+        }
+        for http_url in [
+            "https://runtime.example",
+            "HTTPS://runtime.example",
+            "http://x:8090",
+        ] {
+            assert!(
+                SpiceClientBuilder::new()
+                    .http_url(http_url)
+                    .build()
+                    .await
+                    .is_ok(),
+                "{http_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_url_tls_schemes_build_and_unknown_schemes_fail() {
+        for url in [
+            "grpc+tls://runtime.example:443",
+            "GRPCS://runtime.example:443",
+        ] {
+            assert!(
+                SpiceClientBuilder::new()
+                    .flight_url(url)
+                    .build()
+                    .await
+                    .is_ok(),
+                "{url}"
+            );
+        }
+        for url in ["grpc+tcp://runtime.example:50051", "runtime.example:443"] {
+            assert!(
+                SpiceClientBuilder::new()
+                    .flight_url(url)
+                    .build()
+                    .await
+                    .is_err(),
+                "{url}"
+            );
         }
     }
 

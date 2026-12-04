@@ -2,7 +2,6 @@ use crate::config::GenericError;
 use base64::{Engine as _, engine::general_purpose};
 use std::io::Write;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -106,12 +105,23 @@ impl FlightChannelBuilder {
     /// first RPC. This lets an HTTP-only client be built without a reachable
     /// Flight endpoint.
     ///
+    /// The URL scheme decides the transport and is matched case-insensitively:
+    ///
+    /// - `https://`, `grpc+tls://` and `grpcs://` connect over TLS, honoring the CA
+    ///   certificate and the mTLS client certificate configured on this builder.
+    /// - `http://` and `grpc://` connect without encryption.
+    ///
+    /// Any other scheme, or a URL without one, is rejected here, before anything is
+    /// dialed or any credential is sent.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the endpoint URL is invalid, the TLS configuration
-    /// is invalid, or the certificate files cannot be read.
+    /// Returns an error if the endpoint URL is invalid or has a missing or unsupported
+    /// scheme, the TLS configuration is invalid, or the certificate files cannot be read.
     pub async fn build(self) -> Result<Channel, GenericError> {
-        let mut endpoint = Endpoint::from_str(&self.url)?;
+        let (transport, normalized) = normalize_flight_url(&self.url)?;
+        let mut endpoint = Endpoint::from_shared(normalized)
+            .map_err(|e| format!("Invalid Flight URL `{}`: {e}", redact_userinfo(&self.url)))?;
 
         // tonic sends no HTTP/2 PINGs by default, so a Flight connection is silent
         // between queries and an idle network flow in front of it can be reaped.
@@ -122,31 +132,127 @@ impl FlightChannelBuilder {
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
 
-        if self.url.starts_with("https://") {
-            let cert = if let Some(ca_path) = &self.ca_cert_path {
-                let ca_pem = tokio::fs::read(ca_path).await?;
-                tonic::transport::Certificate::from_pem(ca_pem)
-            } else {
-                system_tls_certificate()?
-            };
-            let domain = self.url.trim_start_matches("https://");
-            let domain = domain.split(':').next().unwrap_or(domain);
-            let mut tls_config = ClientTlsConfig::new()
-                .ca_certificate(cert)
-                .domain_name(domain);
+        match transport {
+            FlightTransport::Tls => {
+                let cert = if let Some(ca_path) = &self.ca_cert_path {
+                    let ca_pem = tokio::fs::read(ca_path).await?;
+                    tonic::transport::Certificate::from_pem(ca_pem)
+                } else {
+                    system_tls_certificate()?
+                };
+                let mut tls_config = ClientTlsConfig::new().ca_certificate(cert);
+                // SNI and certificate verification use the host alone: no port, no
+                // path, no userinfo, and an IPv6 literal without its brackets.
+                if let Some(host) = endpoint.uri().host() {
+                    let host = host.trim_start_matches('[').trim_end_matches(']');
+                    tls_config = tls_config.domain_name(host);
+                }
 
-            if let (Some(cert_path), Some(key_path)) =
-                (&self.client_cert_path, &self.client_key_path)
-            {
-                let cert_pem = tokio::fs::read(cert_path).await?;
-                let key_pem = tokio::fs::read(key_path).await?;
-                tls_config = tls_config.identity(Identity::from_pem(cert_pem, key_pem));
+                if let (Some(cert_path), Some(key_path)) =
+                    (&self.client_cert_path, &self.client_key_path)
+                {
+                    let cert_pem = tokio::fs::read(cert_path).await?;
+                    let key_pem = tokio::fs::read(key_path).await?;
+                    tls_config = tls_config.identity(Identity::from_pem(cert_pem, key_pem));
+                }
+
+                endpoint = endpoint.tls_config(tls_config)?;
             }
+            FlightTransport::Cleartext => {
+                if self.ca_cert_path.is_some() || self.client_cert_path.is_some() {
+                    tracing::warn!(
+                        "A TLS CA or client certificate is configured, but the Flight URL `{}` \
+                         uses an unencrypted scheme, so the Flight connection will not use TLS. \
+                         Use https:// or grpc+tls:// to connect over TLS.",
+                        redact_userinfo(&self.url)
+                    );
+                }
+            }
+        }
 
-            endpoint = endpoint.tls_config(tls_config)?;
+        // tonic wraps a connection in TLS exactly when the endpoint's scheme is `https`,
+        // whatever TLS configuration it carries. Check that invariant on the endpoint
+        // that will actually be dialed, so a URL that asked for TLS can never produce a
+        // channel that sends the handshake's `authorization` header in cleartext.
+        let dials_tls = endpoint.uri().scheme_str() == Some("https");
+        if dials_tls != (transport == FlightTransport::Tls) {
+            return Err(format!(
+                "Refusing to build a Flight channel for `{}`: the requested transport ({transport:?}) \
+                 does not match the endpoint that would be dialed",
+                redact_userinfo(&self.url)
+            )
+            .into());
         }
 
         Ok(endpoint.connect_lazy())
+    }
+}
+
+/// How a Flight channel reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlightTransport {
+    /// TLS, from an `https`, `grpc+tls` or `grpcs` URL.
+    Tls,
+    /// No encryption, from an `http` or `grpc` URL.
+    Cleartext,
+}
+
+/// Schemes that select TLS. `grpc+tls` and `grpcs` are the Arrow Flight spellings.
+const TLS_SCHEMES: [&str; 3] = ["https", "grpc+tls", "grpcs"];
+
+/// Schemes that explicitly select an unencrypted connection.
+const CLEARTEXT_SCHEMES: [&str; 2] = ["http", "grpc"];
+
+/// Classifies a Flight URL by its scheme and rewrites it to the `https://` or `http://`
+/// form tonic dials.
+///
+/// tonic only encrypts a connection whose URI scheme is literally `https`; any other
+/// scheme it accepts, such as `grpc+tls`, is dialed in cleartext. Every URL therefore
+/// goes through here, so the scheme a caller wrote is what decides the transport.
+/// Schemes match case-insensitively. A missing or unknown scheme is an error.
+pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String), GenericError> {
+    let supported = "use https://, grpc+tls:// or grpcs:// for TLS, or http:// or grpc:// \
+                     for an unencrypted connection";
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(format!(
+            "Flight URL `{}` has no scheme; {supported}",
+            redact_userinfo(url)
+        )
+        .into());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let transport = if TLS_SCHEMES.contains(&scheme.as_str()) {
+        FlightTransport::Tls
+    } else if CLEARTEXT_SCHEMES.contains(&scheme.as_str()) {
+        FlightTransport::Cleartext
+    } else {
+        return Err(format!(
+            "Flight URL `{}` has unsupported scheme `{scheme}`; {supported}",
+            redact_userinfo(url)
+        )
+        .into());
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(format!("Flight URL `{}` has no host", redact_userinfo(url)).into());
+    }
+    let normalized_scheme = match transport {
+        FlightTransport::Tls => "https",
+        FlightTransport::Cleartext => "http",
+    };
+    Ok((transport, format!("{normalized_scheme}://{rest}")))
+}
+
+/// The URL with any `user:password@` userinfo masked, for error messages.
+fn redact_userinfo(url: &str) -> String {
+    let (prefix, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{prefix}***@{host}{tail}"),
+        None => url.to_string(),
     }
 }
 
@@ -172,6 +278,7 @@ pub(crate) fn ensure_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     /// AWS documents this idle timeout for `PrivateLink` and NLB flows. A flow that goes
     /// quiet for longer is removed, and the next packet written to it draws a reset.
@@ -250,10 +357,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_new_tls_flight_channel_missing_scheme() {
-        // The authority parses, so a lazy channel is built; any scheme/connection
-        // problem surfaces on the first RPC rather than at build time.
-        let result = new_tls_flight_channel("example.com:443").await;
-        assert!(result.is_ok());
+        // Without a scheme there is no way to know whether TLS was meant, so the
+        // build fails rather than guessing and dialing in cleartext.
+        let err = new_tls_flight_channel("example.com:443")
+            .await
+            .expect_err("a URL without a scheme must be rejected");
+        assert!(err.to_string().contains("has no scheme"), "{err}");
     }
 
     #[test]
@@ -314,6 +423,145 @@ mod tests {
         assert_eq!(
             builder.client_key_path.as_deref(),
             Some(std::path::Path::new("client.key"))
+        );
+    }
+
+    #[test]
+    fn test_normalize_flight_url_maps_tls_schemes_to_https() {
+        for (url, expected) in [
+            ("https://flight.spiceai.io", "https://flight.spiceai.io"),
+            (
+                "grpc+tls://flight.spiceai.io:443",
+                "https://flight.spiceai.io:443",
+            ),
+            (
+                "grpcs://flight.spiceai.io:443",
+                "https://flight.spiceai.io:443",
+            ),
+            ("HTTPS://flight.spiceai.io", "https://flight.spiceai.io"),
+            (
+                "GRPC+TLS://flight.spiceai.io:443",
+                "https://flight.spiceai.io:443",
+            ),
+            (
+                "GRPCS://flight.spiceai.io:443",
+                "https://flight.spiceai.io:443",
+            ),
+            ("Grpc+Tls://[::1]:50051", "https://[::1]:50051"),
+        ] {
+            let (transport, normalized) = normalize_flight_url(url).expect(url);
+            assert_eq!(transport, FlightTransport::Tls, "{url}");
+            assert_eq!(normalized, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_flight_url_keeps_explicit_cleartext_schemes() {
+        for (url, expected) in [
+            ("http://localhost:50051", "http://localhost:50051"),
+            ("grpc://localhost:50051", "http://localhost:50051"),
+            ("HTTP://localhost:50051", "http://localhost:50051"),
+            ("GRPC://127.0.0.1:50051", "http://127.0.0.1:50051"),
+        ] {
+            let (transport, normalized) = normalize_flight_url(url).expect(url);
+            assert_eq!(transport, FlightTransport::Cleartext, "{url}");
+            assert_eq!(normalized, expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_flight_url_rejects_missing_and_unknown_schemes() {
+        for (url, expected) in [
+            ("", "has no scheme"),
+            ("example.com:443", "has no scheme"),
+            ("localhost:50051", "has no scheme"),
+            ("://example.com", "unsupported scheme"),
+            (
+                "grpc+tcp://localhost:50051",
+                "unsupported scheme `grpc+tcp`",
+            ),
+            ("grpc+unix:///tmp/flight.sock", "unsupported scheme"),
+            ("unix:///tmp/flight.sock", "unsupported scheme"),
+            ("ftp://example.com", "unsupported scheme"),
+            ("tls://example.com:443", "unsupported scheme"),
+            ("https://", "has no host"),
+            ("grpc+tls:///path", "has no host"),
+        ] {
+            let err = normalize_flight_url(url).expect_err(url).to_string();
+            assert!(err.contains(expected), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_scheme_errors_do_not_echo_userinfo() {
+        let err = normalize_flight_url("ftp://user:s3cret@example.com/x")
+            .expect_err("ftp is unsupported")
+            .to_string();
+        assert!(!err.contains("s3cret"), "{err}");
+        assert!(err.contains("ftp://***@example.com/x"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_build_rejects_unknown_schemes() {
+        for url in [
+            "grpc+tcp://localhost:50051",
+            "unix:///tmp/flight.sock",
+            "ftp://example.com",
+            "localhost:50051",
+        ] {
+            assert!(new_tls_flight_channel(url).await.is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_build_accepts_every_supported_scheme() {
+        for url in [
+            "https://localhost:50051",
+            "grpc+tls://localhost:50051",
+            "grpcs://localhost:50051",
+            "HTTPS://localhost:50051",
+            "GRPC+TLS://localhost:50051",
+            "GRPCS://localhost:50051",
+            "http://localhost:50051",
+            "grpc://localhost:50051",
+            "GRPC://localhost:50051",
+        ] {
+            assert!(new_tls_flight_channel(url).await.is_ok(), "{url}");
+        }
+    }
+
+    /// A TLS scheme takes the TLS branch, which reads the mTLS identity. The old
+    /// `starts_with("https://")` check skipped it for `grpc+tls://` and `grpcs://`, so a
+    /// missing client certificate went unnoticed and the channel was built in cleartext.
+    #[tokio::test]
+    async fn test_tls_schemes_load_the_client_certificate() {
+        for url in [
+            "grpc+tls://localhost:50051",
+            "grpcs://localhost:50051",
+            "GRPC+TLS://localhost:50051",
+            "https://localhost:50051",
+        ] {
+            let result = FlightChannelBuilder::new(url)
+                .with_client_certificate("/nonexistent/client.crt", "/nonexistent/client.key")
+                .build()
+                .await;
+            assert!(
+                result.is_err(),
+                "{url}: the client certificate must be read on the TLS path"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redact_userinfo_leaves_plain_urls_alone() {
+        assert_eq!(
+            redact_userinfo("https://flight.spiceai.io:443/a@b"),
+            "https://flight.spiceai.io:443/a@b"
+        );
+        assert_eq!(redact_userinfo("example.com:443"), "example.com:443");
+        assert_eq!(
+            redact_userinfo("grpc+tls://u:p@host:443"),
+            "grpc+tls://***@host:443"
         );
     }
 }
