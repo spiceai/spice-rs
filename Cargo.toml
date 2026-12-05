@@ -49,3 +49,11 @@ winver = "1.0.0"
 regex = "1.10.6"
 tokio = { version = "1.37.0", features = ["macros", "net", "time"] }
 wiremock = "0.6.5"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+clone_on_ref_ptr = "deny"
+module_name_repetitions = "allow"
+large_futures = "allow"
