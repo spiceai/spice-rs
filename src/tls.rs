@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Once;
 use std::time::Duration;
 
+use tonic::codegen::http::uri::{Scheme, Uri};
 use tonic::transport::channel::{ClientTlsConfig, Endpoint};
 use tonic::transport::{Channel, Identity};
 
@@ -110,6 +111,8 @@ impl FlightChannelBuilder {
     /// - `https://`, `grpc+tls://` and `grpcs://` connect over TLS, honoring the CA
     ///   certificate and the mTLS client certificate configured on this builder.
     /// - `http://` and `grpc://` connect without encryption.
+    /// - `unix:///path/to/socket` (or `unix:/path/to/socket`) connects to a local Unix
+    ///   domain socket, without TLS.
     ///
     /// Any other scheme, or a URL without one, is rejected here, before anything is
     /// dialed or any credential is sent.
@@ -119,161 +122,129 @@ impl FlightChannelBuilder {
     /// Returns an error if the endpoint URL is invalid or has a missing or unsupported
     /// scheme, the TLS configuration is invalid, or the certificate files cannot be read.
     pub async fn build(self) -> Result<Channel, GenericError> {
-        let (transport, normalized) = normalize_flight_url(&self.url)?;
-        let mut endpoint = Endpoint::from_shared(normalized)
-            .map_err(|e| format!("Invalid Flight URL `{}`: {e}", redact_userinfo(&self.url)))?;
+        Ok(self.build_endpoint().await?.connect_lazy())
+    }
 
+    /// Resolves the URL and applies the transport settings, short of creating the channel.
+    ///
+    /// The client builder reads the resolved endpoint to pair a Flight URL with its HTTP
+    /// URL, so every spelling of a scheme pairs the same way.
+    pub(crate) async fn build_endpoint(self) -> Result<Endpoint, GenericError> {
         // tonic sends no HTTP/2 PINGs by default, so a Flight connection is silent
         // between queries and an idle network flow in front of it can be reaped.
         // `keep_alive_while_idle` is the part that matters: without it tonic only pings
         // while an RPC is in flight, which is exactly when the flow is not idle.
-        endpoint = endpoint
+        let mut endpoint = flight_endpoint(&self.url)?
             .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
 
-        match transport {
-            FlightTransport::Tls => {
-                let cert = if let Some(ca_path) = &self.ca_cert_path {
-                    let ca_pem = tokio::fs::read(ca_path).await?;
-                    tonic::transport::Certificate::from_pem(ca_pem)
-                } else {
-                    system_tls_certificate()?
-                };
-                let mut tls_config = ClientTlsConfig::new().ca_certificate(cert);
-                // SNI and certificate verification use the host alone: no port, no
-                // path, no userinfo, and an IPv6 literal without its brackets.
-                if let Some(host) = endpoint.uri().host() {
-                    let host = host.trim_start_matches('[').trim_end_matches(']');
-                    tls_config = tls_config.domain_name(host);
-                }
-
-                if let (Some(cert_path), Some(key_path)) =
-                    (&self.client_cert_path, &self.client_key_path)
-                {
-                    let cert_pem = tokio::fs::read(cert_path).await?;
-                    let key_pem = tokio::fs::read(key_path).await?;
-                    tls_config = tls_config.identity(Identity::from_pem(cert_pem, key_pem));
-                }
-
-                endpoint = endpoint.tls_config(tls_config)?;
-            }
-            FlightTransport::Cleartext => {
-                if self.ca_cert_path.is_some() || self.client_cert_path.is_some() {
-                    tracing::warn!(
-                        "A TLS CA or client certificate is configured, but the Flight URL `{}` \
-                         uses an unencrypted scheme, so the Flight connection will not use TLS. \
-                         Use https:// or grpc+tls:// to connect over TLS.",
-                        redact_userinfo(&self.url)
-                    );
-                }
-            }
-        }
-
         // tonic wraps a connection in TLS exactly when the endpoint's scheme is `https`,
-        // whatever TLS configuration it carries. Check that invariant on the endpoint
-        // that will actually be dialed, so a URL that asked for TLS can never produce a
-        // channel that sends the handshake's `authorization` header in cleartext.
-        let dials_tls = endpoint.uri().scheme_str() == Some("https");
-        if dials_tls != (transport == FlightTransport::Tls) {
-            return Err(format!(
-                "Refusing to build a Flight channel for `{}`: the requested transport ({transport:?}) \
-                 does not match the endpoint that would be dialed",
-                redact_userinfo(&self.url)
-            )
-            .into());
+        // so that scheme, and nothing else, decides whether TLS is configured here.
+        if endpoint.uri().scheme() == Some(&Scheme::HTTPS) {
+            let roots = if let Some(ca_path) = &self.ca_cert_path {
+                tonic::transport::Certificate::from_pem(tokio::fs::read(ca_path).await?)
+            } else {
+                // Reading the platform's certificate store blocks, so it runs off the
+                // async runtime.
+                tokio::task::spawn_blocking(system_tls_certificate).await??
+            };
+            // tonic verifies the server against the endpoint's host, which is also the
+            // SNI name: no port or userinfo, and an IPv6 literal without its brackets.
+            let mut tls_config = ClientTlsConfig::new().ca_certificate(roots);
+            if let (Some(cert_path), Some(key_path)) =
+                (&self.client_cert_path, &self.client_key_path)
+            {
+                let cert_pem = tokio::fs::read(cert_path).await?;
+                let key_pem = tokio::fs::read(key_path).await?;
+                tls_config = tls_config.identity(Identity::from_pem(cert_pem, key_pem));
+            }
+            endpoint = endpoint.tls_config(tls_config)?;
+        } else if self.ca_cert_path.is_some() || self.client_cert_path.is_some() {
+            tracing::warn!(
+                "A TLS CA or client certificate is configured, but {} does not use TLS, so \
+                 the Flight connection will not be encrypted. Use https:// or grpc+tls:// to \
+                 connect over TLS.",
+                describe_url("the Flight URL", &self.url)
+            );
         }
 
-        Ok(endpoint.connect_lazy())
+        Ok(endpoint)
     }
 }
 
-/// How a Flight channel reaches the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FlightTransport {
-    /// TLS, from an `https`, `grpc+tls` or `grpcs` URL.
-    Tls,
-    /// No encryption, from an `http` or `grpc` URL.
-    Cleartext,
-}
+/// The Flight URL forms an error message suggests.
+const FLIGHT_URL_SCHEMES: &str = "use https://, grpc+tls:// or grpcs:// for TLS, http:// or \
+                                  grpc:// for an unencrypted connection, or unix:// for a local \
+                                  Unix domain socket";
 
-/// Schemes that select TLS. `grpc+tls` and `grpcs` are the Arrow Flight spellings.
-const TLS_SCHEMES: [&str; 3] = ["https", "grpc+tls", "grpcs"];
-
-/// Schemes that explicitly select an unencrypted connection.
-const CLEARTEXT_SCHEMES: [&str; 2] = ["http", "grpc"];
-
-/// Classifies a Flight URL by its scheme and rewrites it to the `https://` or `http://`
-/// form tonic dials.
+/// Resolves a Flight URL to the endpoint tonic dials.
 ///
 /// tonic only encrypts a connection whose URI scheme is literally `https`; any other
-/// scheme it accepts, such as `grpc+tls`, is dialed in cleartext. Every URL therefore
-/// goes through here, so the scheme a caller wrote is what decides the transport.
-/// Schemes match case-insensitively. A missing or unknown scheme is an error.
-pub(crate) fn normalize_flight_url(url: &str) -> Result<(FlightTransport, String), GenericError> {
-    let supported = "use https://, grpc+tls:// or grpcs:// for TLS, or http:// or grpc:// \
-                     for an unencrypted connection";
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(format!(
-            "Flight URL `{}` has no scheme; {supported}",
-            redact_userinfo(url)
+/// scheme it accepts, such as `grpc+tls`, is dialed in cleartext. So the scheme of every
+/// network URL is rewritten here to `https` or `http`, and the scheme a caller wrote is
+/// what decides the transport. Schemes match case-insensitively. A `unix:` URL goes to
+/// tonic's Unix domain socket connector. A missing or unknown scheme is an error.
+pub(crate) fn flight_endpoint(url: &str) -> Result<Endpoint, GenericError> {
+    let rejected = |problem: &str| -> GenericError {
+        format!(
+            "{} {problem}; {FLIGHT_URL_SCHEMES}",
+            describe_url("Flight URL", url)
         )
-        .into());
+        .into()
     };
-    if !is_valid_scheme(scheme) {
-        // Not printed: text before `://` that is not a scheme may be a credential.
-        return Err(format!(
-            "Flight URL `{}` has an invalid scheme; {supported}",
-            redact_userinfo(url)
-        )
-        .into());
+
+    if let Some(rest) = url
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("unix:"))
+        .and_then(|_| url.get(5..))
+    {
+        let path = rest.strip_prefix("//").unwrap_or(rest);
+        if path.is_empty() {
+            return Err(rejected("has no socket path"));
+        }
+        // tonic only recognizes the lowercase prefix.
+        return Endpoint::from_shared(format!("unix:{path}"))
+            .map_err(|e| rejected(&format!("is not a valid URL ({e})")));
     }
-    let scheme = scheme.to_ascii_lowercase();
-    let transport = if TLS_SCHEMES.contains(&scheme.as_str()) {
-        FlightTransport::Tls
-    } else if CLEARTEXT_SCHEMES.contains(&scheme.as_str()) {
-        FlightTransport::Cleartext
-    } else {
-        return Err(format!(
-            "Flight URL `{}` has unsupported scheme `{scheme}`; {supported}",
-            redact_userinfo(url)
-        )
-        .into());
+
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| rejected(&format!("is not a valid URL ({e})")))?;
+    let scheme = match uri.scheme_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("https" | "grpc+tls" | "grpcs") => Scheme::HTTPS,
+        Some("http" | "grpc") => Scheme::HTTP,
+        Some(_) => return Err(rejected("has an unsupported scheme")),
+        None => return Err(rejected("has no scheme")),
     };
-    if rest.is_empty() || rest.starts_with('/') {
-        return Err(format!("Flight URL `{}` has no host", redact_userinfo(url)).into());
-    }
-    let normalized_scheme = match transport {
-        FlightTransport::Tls => "https",
-        FlightTransport::Cleartext => "http",
-    };
-    Ok((transport, format!("{normalized_scheme}://{rest}")))
+    let mut parts = uri.into_parts();
+    parts.scheme = Some(scheme);
+    let uri = Uri::from_parts(parts).map_err(|e| rejected(&format!("is not a valid URL ({e})")))?;
+    Ok(Endpoint::from(uri))
 }
 
-/// Whether `scheme` has RFC 3986 scheme syntax: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
-fn is_valid_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// The URL with any `user:password@` userinfo masked, for error messages.
+/// Names a URL in an error or log message by its scheme, host and port alone, as in
+/// ``Flight URL `https://flight.spiceai.io:443` ``.
 ///
-/// Errors are often logged, and a malformed URL (an extra slash, a missing scheme) can
-/// put userinfo where a strict parser would not look for it. So everything after the
-/// scheme up to the last `@` anywhere in the string is masked. This can hide part of a
-/// path that contains `@`, which is acceptable in an error message.
-pub(crate) fn redact_userinfo(url: &str) -> String {
-    // Keep a prefix only when it is a syntactically valid scheme; anything else before
-    // `://` (such as `user:password`) is masked along with the rest.
-    let (prefix, rest) = match url.split_once("://") {
-        Some((scheme, rest)) if is_valid_scheme(scheme) => (format!("{scheme}://"), rest),
-        _ => (String::new(), url),
+/// Errors are often logged, and any other part of a URL can carry a credential:
+/// userinfo, a path, a query string, or text a caller meant as something else that a
+/// parser reads as a scheme. A URL that does not parse, or has no host, is not shown.
+pub(crate) fn describe_url(kind: &str, url: &str) -> String {
+    let Ok(uri) = url.parse::<Uri>() else {
+        return kind.to_string();
     };
-    match rest.rsplit_once('@') {
-        Some((_, after)) => format!("{prefix}***@{after}"),
-        None => url.to_string(),
-    }
+    let Some(host) = uri.host() else {
+        return kind.to_string();
+    };
+    let scheme = uri
+        .scheme_str()
+        .map(|scheme| format!("{scheme}://"))
+        .unwrap_or_default();
+    let port = uri
+        .port_u16()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{kind} `{scheme}{host}{port}`")
 }
 
 /// Creates a new TLS-enabled Flight channel.
@@ -298,7 +269,6 @@ pub(crate) fn ensure_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::str::FromStr;
 
     /// AWS documents this idle timeout for `PrivateLink` and NLB flows. A flow that goes
     /// quiet for longer is removed, and the next packet written to it draws a reset.
@@ -350,18 +320,6 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[test]
-    fn test_endpoint_parsing_valid_https() {
-        let endpoint = Endpoint::from_str("https://flight.spiceai.io");
-        assert!(endpoint.is_ok());
-    }
-
-    #[test]
-    fn test_endpoint_parsing_valid_http() {
-        let endpoint = Endpoint::from_str("http://localhost:50051");
-        assert!(endpoint.is_ok());
-    }
-
     #[tokio::test]
     async fn test_new_tls_flight_channel_empty_url() {
         let result = new_tls_flight_channel("").await;
@@ -383,30 +341,6 @@ mod tests {
             .await
             .expect_err("a URL without a scheme must be rejected");
         assert!(err.to_string().contains("has no scheme"), "{err}");
-    }
-
-    #[test]
-    fn test_endpoint_parsing_with_path() {
-        let endpoint = Endpoint::from_str("https://flight.spiceai.io/path");
-        assert!(endpoint.is_ok());
-    }
-
-    #[test]
-    fn test_endpoint_parsing_with_port() {
-        let endpoint = Endpoint::from_str("https://flight.spiceai.io:443");
-        assert!(endpoint.is_ok());
-    }
-
-    #[test]
-    fn test_endpoint_parsing_localhost_ipv4() {
-        let endpoint = Endpoint::from_str("http://127.0.0.1:50051");
-        assert!(endpoint.is_ok());
-    }
-
-    #[test]
-    fn test_endpoint_parsing_localhost_ipv6() {
-        let endpoint = Endpoint::from_str("http://[::1]:50051");
-        assert!(endpoint.is_ok());
     }
 
     #[test]
@@ -446,10 +380,20 @@ mod tests {
         );
     }
 
+    /// The URI tonic dials for a Flight URL: its scheme rewritten to `https` for TLS or
+    /// `http` for cleartext, the rest unchanged.
     #[test]
-    fn test_normalize_flight_url_maps_tls_schemes_to_https() {
-        for (url, expected) in [
+    fn test_flight_endpoint_rewrites_the_scheme_tonic_dials() {
+        for (url, dialed) in [
             ("https://flight.spiceai.io", "https://flight.spiceai.io"),
+            (
+                "https://flight.spiceai.io/path",
+                "https://flight.spiceai.io/path",
+            ),
+            (
+                "https://flight.spiceai.io:443",
+                "https://flight.spiceai.io:443",
+            ),
             (
                 "grpc+tls://flight.spiceai.io:443",
                 "https://flight.spiceai.io:443",
@@ -468,99 +412,123 @@ mod tests {
                 "https://flight.spiceai.io:443",
             ),
             ("Grpc+Tls://[::1]:50051", "https://[::1]:50051"),
-        ] {
-            let (transport, normalized) = normalize_flight_url(url).expect(url);
-            assert_eq!(transport, FlightTransport::Tls, "{url}");
-            assert_eq!(normalized, expected, "{url}");
-        }
-    }
-
-    #[test]
-    fn test_normalize_flight_url_keeps_explicit_cleartext_schemes() {
-        for (url, expected) in [
             ("http://localhost:50051", "http://localhost:50051"),
             ("grpc://localhost:50051", "http://localhost:50051"),
             ("HTTP://localhost:50051", "http://localhost:50051"),
             ("GRPC://127.0.0.1:50051", "http://127.0.0.1:50051"),
+            ("http://[::1]:50051", "http://[::1]:50051"),
         ] {
-            let (transport, normalized) = normalize_flight_url(url).expect(url);
-            assert_eq!(transport, FlightTransport::Cleartext, "{url}");
-            assert_eq!(normalized, expected, "{url}");
+            let endpoint = flight_endpoint(url).expect(url);
+            let dialed: Uri = dialed.parse().expect(dialed);
+            assert_eq!(endpoint.uri(), &dialed, "{url}");
+        }
+    }
+
+    /// A `unix:` URL goes to tonic's socket connector, whose placeholder URI is `http`,
+    /// so a socket connection is never configured for TLS.
+    #[test]
+    fn test_flight_endpoint_accepts_unix_sockets() {
+        for url in [
+            "unix:///tmp/flight.sock",
+            "unix:/tmp/flight.sock",
+            "UNIX:///tmp/flight.sock",
+        ] {
+            let endpoint = flight_endpoint(url).expect(url);
+            assert_eq!(endpoint.uri().scheme(), Some(&Scheme::HTTP), "{url}");
+        }
+        for url in ["unix:", "unix://"] {
+            let err = flight_endpoint(url).expect_err(url).to_string();
+            assert!(err.contains("has no socket path"), "{url}: {err}");
         }
     }
 
     #[test]
-    fn test_normalize_flight_url_rejects_missing_and_unknown_schemes() {
-        for (url, expected) in [
-            ("", "has no scheme"),
+    fn test_flight_endpoint_rejects_missing_and_unknown_schemes() {
+        for (url, problem) in [
             ("example.com:443", "has no scheme"),
             ("localhost:50051", "has no scheme"),
-            ("://example.com", "invalid scheme"),
-            ("alice:s3cret://@example.com:443", "invalid scheme"),
-            ("alice:s3cret@host:443/path://target", "invalid scheme"),
-            (
-                "grpc+tcp://localhost:50051",
-                "unsupported scheme `grpc+tcp`",
-            ),
-            ("grpc+unix:///tmp/flight.sock", "unsupported scheme"),
-            ("unix:///tmp/flight.sock", "unsupported scheme"),
-            ("ftp://example.com", "unsupported scheme"),
-            ("tls://example.com:443", "unsupported scheme"),
-            ("https://", "has no host"),
-            ("grpc+tls:///path", "has no host"),
+            ("grpc+tcp://localhost:50051", "has an unsupported scheme"),
+            ("ftp://example.com", "has an unsupported scheme"),
+            ("tls://example.com:443", "has an unsupported scheme"),
         ] {
-            let err = normalize_flight_url(url).expect_err(url).to_string();
-            assert!(err.contains(expected), "{url}: {err}");
+            let err = flight_endpoint(url).expect_err(url).to_string();
+            assert!(err.contains(problem), "{url}: {err}");
+            assert!(err.contains("use https://"), "{url}: {err}");
         }
-    }
-
-    #[test]
-    fn test_invalid_scheme_errors_do_not_echo_credentials() {
         for url in [
+            "",
+            "://example.com",
+            "https://",
+            "grpc+tls:///path",
+            "grpc+unix:///tmp/flight.sock",
             "alice:s3cret://@example.com:443",
             "alice:s3cret@host:443/path://target",
-            "ftp:///alice:s3cret@example.com",
         ] {
-            let err = normalize_flight_url(url).expect_err(url).to_string();
-            assert!(!err.contains("s3cret"), "{url}: {err}");
+            assert!(flight_endpoint(url).is_err(), "{url}");
         }
+    }
+
+    /// Errors name a URL by its scheme, host and port only, so userinfo, a path, a query
+    /// string or a mistyped credential never reach a log.
+    #[test]
+    fn test_flight_url_errors_never_echo_credentials() {
+        for url in [
+            "alice:s3cret://@example.com:443",
+            "alice:s3cret://example.com",
+            "alice:s3cret@host:443/path://target",
+            "alice:s3cret@example.com:443",
+            "ftp:///alice:s3cret@example.com",
+            "ftp://alice:s3cret@example.com/s3cret?token=s3cret#s3cret",
+            "grpc+tcp://alice:s3cret@example.com:50051/s3cret?token=s3cret",
+        ] {
+            let err = flight_endpoint(url).expect_err(url).to_string();
+            assert!(
+                !err.contains("s3cret") && !err.contains("alice"),
+                "{url}: {err}"
+            );
+        }
+        let err = flight_endpoint("ftp://alice:s3cret@example.com:21/x?token=s3cret")
+            .expect_err("ftp is unsupported")
+            .to_string();
+        assert!(err.contains("Flight URL `ftp://example.com:21`"), "{err}");
     }
 
     #[test]
-    fn test_scheme_errors_do_not_echo_userinfo() {
-        let err = normalize_flight_url("ftp://user:s3cret@example.com/x")
-            .expect_err("ftp is unsupported")
-            .to_string();
-        assert!(!err.contains("s3cret"), "{err}");
-        assert!(err.contains("ftp://***@example.com/x"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn test_build_rejects_unknown_schemes() {
-        for url in [
-            "grpc+tcp://localhost:50051",
-            "unix:///tmp/flight.sock",
-            "ftp://example.com",
-            "localhost:50051",
+    fn test_describe_url_shows_only_scheme_host_and_port() {
+        for (url, described) in [
+            (
+                "https://flight.spiceai.io:443/path?q=1#f",
+                "URL `https://flight.spiceai.io:443`",
+            ),
+            ("grpc+tls://u:p@host:443", "URL `grpc+tls://host:443`"),
+            ("alice:s3cret@example.com:443", "URL `example.com:443`"),
+            ("http://[::1]:50051", "URL `http://[::1]:50051`"),
+            ("alice:s3cret://example.com", "URL"),
+            ("unix:///tmp/flight.sock", "URL"),
+            ("", "URL"),
         ] {
-            assert!(new_tls_flight_channel(url).await.is_err(), "{url}");
+            assert_eq!(describe_url("URL", url), described, "{url}");
         }
     }
 
     #[tokio::test]
-    async fn test_build_accepts_every_supported_scheme() {
-        for url in [
-            "https://localhost:50051",
-            "grpc+tls://localhost:50051",
-            "grpcs://localhost:50051",
-            "HTTPS://localhost:50051",
-            "GRPC+TLS://localhost:50051",
-            "GRPCS://localhost:50051",
-            "http://localhost:50051",
-            "grpc://localhost:50051",
-            "GRPC://localhost:50051",
+    async fn test_build_accepts_supported_schemes_and_rejects_the_rest() {
+        for (url, builds) in [
+            ("https://localhost:50051", true),
+            ("grpc+tls://localhost:50051", true),
+            ("grpcs://localhost:50051", true),
+            ("HTTPS://localhost:50051", true),
+            ("GRPC+TLS://localhost:50051", true),
+            ("GRPCS://localhost:50051", true),
+            ("http://localhost:50051", true),
+            ("grpc://localhost:50051", true),
+            ("GRPC://localhost:50051", true),
+            ("unix:///tmp/flight.sock", true),
+            ("grpc+tcp://localhost:50051", false),
+            ("ftp://example.com", false),
+            ("localhost:50051", false),
         ] {
-            assert!(new_tls_flight_channel(url).await.is_ok(), "{url}");
+            assert_eq!(new_tls_flight_channel(url).await.is_ok(), builds, "{url}");
         }
     }
 
@@ -583,34 +551,6 @@ mod tests {
                 result.is_err(),
                 "{url}: the client certificate must be read on the TLS path"
             );
-        }
-    }
-
-    #[test]
-    fn test_redact_userinfo() {
-        assert_eq!(
-            redact_userinfo("https://flight.spiceai.io:443/path"),
-            "https://flight.spiceai.io:443/path"
-        );
-        assert_eq!(redact_userinfo("example.com:443"), "example.com:443");
-        for (url, expected) in [
-            ("grpc+tls://u:p@host:443", "grpc+tls://***@host:443"),
-            ("ftp:///alice:s3cret@example.com", "ftp://***@example.com"),
-            (
-                "ftp://alice:s3cret@example.com/x",
-                "ftp://***@example.com/x",
-            ),
-            ("alice:s3cret@example.com:443", "***@example.com:443"),
-            ("https://host/a?u=alice:s3cret@x", "https://***@x"),
-            ("alice:s3cret://@example.com:443", "***@example.com:443"),
-            (
-                "alice:s3cret@host:443/path://target",
-                "***@host:443/path://target",
-            ),
-        ] {
-            let redacted = redact_userinfo(url);
-            assert_eq!(redacted, expected, "{url}");
-            assert!(!redacted.contains("s3cret"), "{url}");
         }
     }
 }

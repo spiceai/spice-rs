@@ -19,6 +19,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_flight::error::FlightError;
 use snafu::Snafu;
 use std::sync::Arc;
+use tonic::codegen::http::Uri;
 
 const MAX_RETRIES: u32 = 3;
 
@@ -972,29 +973,44 @@ impl SpiceClient {
 /// behind a proxy — says nothing about where that runtime serves HTTP, and it may not be
 /// on this machine at all. Answering `None` there leaves the HTTP half unset rather than
 /// pointing a credentialed client at whatever is listening on the local HTTP port.
-fn default_http_url_for(flight_url: &str) -> Option<&'static str> {
-    match flight_url {
-        SPICE_CLOUD_FLIGHT_ADDR => Some(SPICE_CLOUD_HTTP_ADDR),
-        SPICE_LOCAL_FLIGHT_ADDR => Some(SPICE_LOCAL_HTTP_ADDR),
-        _ => None,
-    }
+///
+/// `flight` is the URI the Flight channel dials, with its scheme already resolved, so
+/// `grpc+tls://flight.spiceai.io` pairs the same way as `https://flight.spiceai.io`.
+fn default_http_url_for(flight: &Uri) -> Option<&'static str> {
+    [
+        (SPICE_CLOUD_FLIGHT_ADDR, SPICE_CLOUD_HTTP_ADDR),
+        (SPICE_LOCAL_FLIGHT_ADDR, SPICE_LOCAL_HTTP_ADDR),
+    ]
+    .into_iter()
+    .find(|(flight_addr, _)| {
+        flight_addr
+            .parse::<Uri>()
+            .is_ok_and(|known| known == *flight)
+    })
+    .map(|(_, http_addr)| http_addr)
 }
 
 /// Rejects an HTTP endpoint whose scheme is not `http` or `https`, at `build()`, so a
 /// mistyped URL fails up front instead of on the first HTTP-backed call. The scheme is
 /// matched case-insensitively, the same as for the Flight URL.
 fn validate_http_url(http_url: &str) -> Result<(), GenericError> {
-    // Error messages are often logged, so they never echo `user:password@` userinfo.
-    let shown = crate::tls::redact_userinfo(http_url);
-    let parsed =
-        reqwest::Url::parse(http_url).map_err(|e| format!("Invalid HTTP URL `{shown}`: {e}"))?;
+    // Error messages are often logged, so they name the URL by scheme, host and port only.
+    let rejected = |problem: &str| -> GenericError {
+        format!(
+            "{} {problem}; use https:// (or http:// for an unencrypted connection)",
+            crate::tls::describe_url("HTTP URL", http_url)
+        )
+        .into()
+    };
+    let parsed = reqwest::Url::parse(http_url)
+        .map_err(|e| rejected(&format!("is not a valid URL ({e})")))?;
     match parsed.scheme() {
         "http" | "https" => Ok(()),
-        scheme => Err(format!(
-            "HTTP URL `{shown}` has unsupported scheme `{scheme}`; use https:// (or http:// \
-             for an unencrypted connection)"
-        )
-        .into()),
+        // The URL parser takes the text before the first `:` as a scheme even without
+        // `//`, so `user:password@host` and `host:port` land here, and that text is
+        // never printed.
+        _ if !http_url.contains("://") => Err(rejected("has no scheme")),
+        _ => Err(rejected("has an unsupported scheme")),
     }
 }
 
@@ -1061,6 +1077,11 @@ impl SpiceClientBuilder {
     }
 
     /// Configures the `SpiceClient` to use the given Spice Flight endpoint.
+    ///
+    /// The scheme decides the transport, case-insensitively: `https://`, `grpc+tls://` or
+    /// `grpcs://` connect over TLS, `http://` or `grpc://` without encryption, and
+    /// `unix:///path/to/socket` to a local Unix domain socket. `build()` rejects any other
+    /// scheme, or a URL without one, before anything is dialed.
     #[must_use]
     pub fn flight_url(mut self, flight_url: &str) -> Self {
         self.flight_url = Some(flight_url.to_string());
@@ -1179,7 +1200,7 @@ impl SpiceClientBuilder {
         if let Some(ca) = &self.tls_ca_certificate_file {
             channel_builder = channel_builder.with_ca_certificate(ca);
         }
-        let flight_channel = channel_builder.build().await?;
+        let flight_endpoint = channel_builder.build_endpoint().await?;
 
         // The HTTP endpoint follows the Flight endpoint unless it was named outright:
         // one runtime serves both, so deriving it here is what keeps the HTTP-backed
@@ -1190,13 +1211,11 @@ impl SpiceClientBuilder {
         let http_url = self
             .http_url
             .clone()
-            .or_else(|| default_http_url_for(url).map(ToString::to_string));
-
-        if let Some(http_url) = &http_url {
-            validate_http_url(http_url)?;
-        }
+            .or_else(|| default_http_url_for(flight_endpoint.uri()).map(ToString::to_string));
+        let flight_channel = flight_endpoint.connect_lazy();
 
         let http_client = if let Some(http_url) = http_url {
+            validate_http_url(&http_url)?;
             // Built from the shared helper so the API key cannot follow a redirect off the
             // origin it was configured for (#12502).
             let mut builder = crate::redirect::credentialed_client_builder();
@@ -2816,34 +2835,20 @@ mod tests {
 
     #[tokio::test]
     async fn http_url_with_an_unsupported_scheme_fails_at_build() {
-        for http_url in [
-            "grpc+tls://runtime.example:443",
-            "localhost:8090",
-            "ftp://x",
+        for (http_url, problem) in [
+            (
+                "grpc+tls://runtime.example:443",
+                "has an unsupported scheme",
+            ),
+            ("ftp://x", "has an unsupported scheme"),
+            ("localhost:8090", "has no scheme"),
+            ("alice:s3cret@example.com:443", "has no scheme"),
         ] {
             let result = SpiceClientBuilder::new().http_url(http_url).build().await;
             let Err(err) = result else {
                 panic!("{http_url}: expected build() to fail");
             };
-            assert!(
-                err.to_string().contains("unsupported scheme"),
-                "{http_url}: {err}"
-            );
-        }
-        for http_url in [
-            "ftp://alice:s3cret@example.com",
-            "grpc+tls://alice:s3cret@host:443",
-            "ftp:///alice:s3cret@example.com",
-            "alice:s3cret@example.com:443",
-            "alice:s3cret://@example.com:443",
-            "alice:s3cret@host:443/path://target",
-        ] {
-            let result = SpiceClientBuilder::new().http_url(http_url).build().await;
-            let Err(err) = result else {
-                panic!("expected build() to fail");
-            };
-            assert!(!err.to_string().contains("s3cret"), "{err}");
-            assert!(err.to_string().contains("***@"), "{err}");
+            assert!(err.to_string().contains(problem), "{http_url}: {err}");
         }
         for http_url in [
             "https://runtime.example",
@@ -2861,29 +2866,68 @@ mod tests {
         }
     }
 
+    /// An HTTP URL error names the URL by scheme, host and port only: no userinfo, path or
+    /// query string, and no text the URL parser took for a scheme.
     #[tokio::test]
-    async fn flight_url_tls_schemes_build_and_unknown_schemes_fail() {
-        for url in [
-            "grpc+tls://runtime.example:443",
-            "GRPCS://runtime.example:443",
+    async fn http_url_errors_never_echo_credentials() {
+        for http_url in [
+            "ftp://alice:s3cret@example.com",
+            "grpc+tls://alice:s3cret@host:443",
+            "ftp:///alice:s3cret@example.com",
+            "alice:s3cret@example.com:443",
+            "alice:s3cret://@example.com:443",
+            "alice:s3cret://example.com",
+            "alice:s3cret@host:443/path://target",
+            "ghp_s3cret:x-oauth-basic@example.com",
+            "ftp://example.com/s3cret?token=s3cret#s3cret",
         ] {
+            let result = SpiceClientBuilder::new().http_url(http_url).build().await;
+            let Err(err) = result else {
+                panic!("{http_url}: expected build() to fail");
+            };
+            let message = err.to_string();
             assert!(
-                SpiceClientBuilder::new()
-                    .flight_url(url)
-                    .build()
-                    .await
-                    .is_ok(),
-                "{url}"
+                !message.contains("s3cret") && !message.contains("alice"),
+                "{http_url}: {message}"
             );
         }
-        for url in ["grpc+tcp://runtime.example:50051", "runtime.example:443"] {
-            assert!(
-                SpiceClientBuilder::new()
-                    .flight_url(url)
-                    .build()
-                    .await
-                    .is_err(),
-                "{url}"
+        let err = SpiceClientBuilder::new()
+            .http_url("ftp://alice:s3cret@example.com:21/x?token=s3cret")
+            .build()
+            .await
+            .err()
+            .expect("ftp is unsupported");
+        assert!(
+            err.to_string().contains("HTTP URL `ftp://example.com:21`"),
+            "{err}"
+        );
+    }
+
+    /// Every spelling of the Spice Cloud and local Flight endpoints pairs with the same HTTP
+    /// endpoint, because the pairing reads the URL the Flight channel dials.
+    #[tokio::test]
+    async fn flight_url_scheme_spellings_derive_the_same_http_url() {
+        for (flight_url, http_url) in [
+            ("https://flight.spiceai.io", Some(SPICE_CLOUD_HTTP_ADDR)),
+            ("grpc+tls://flight.spiceai.io", Some(SPICE_CLOUD_HTTP_ADDR)),
+            ("GRPCS://flight.spiceai.io", Some(SPICE_CLOUD_HTTP_ADDR)),
+            ("HTTPS://Flight.SpiceAI.io/", Some(SPICE_CLOUD_HTTP_ADDR)),
+            ("http://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
+            ("grpc://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
+            ("HTTP://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
+            ("grpc+tls://runtime.example:443", None),
+            ("http://localhost:50052", None),
+            ("unix:///tmp/flight.sock", None),
+        ] {
+            let client = SpiceClientBuilder::new()
+                .flight_url(flight_url)
+                .build()
+                .await
+                .unwrap_or_else(|e| panic!("{flight_url}: {e}"));
+            assert_eq!(
+                client.http_client.as_ref().map(|http| http.base_url()),
+                http_url,
+                "{flight_url}"
             );
         }
     }

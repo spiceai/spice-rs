@@ -22,12 +22,12 @@ prost-types = "0.14.1"
 rustls = "0.23.5"
 tokio = { version = "1.37.0", features = ["rt-multi-thread", "fs", "sync"] }
 rustls-native-certs = "0.8.1"
-tonic = { version = "0.14", default-features = false, features = [
+# 0.14.7 is the first to take an IPv6 literal without its brackets as the TLS server name.
+tonic = { version = "0.14.7", default-features = false, features = [
   "transport",
   "tls-ring",
   "tls-native-roots",
 ] }
-rustls-pemfile = "1.0.4"
 reqwest = { version = "0.12.4", features = ["json", "rustls-tls"] }
 # Minimum for reqwest's rustls roots: 1.0.10 removes the emSign ECC Root CA - G3 root.
 webpki-roots = "1.0.10"

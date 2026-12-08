@@ -3,21 +3,27 @@
 //! Before this was enforced, only a URL that began with the exact string `https://` got TLS.
 //! `grpc+tls://` and `grpcs://`, the Arrow Flight spellings of TLS, and `HTTPS://` were dialed
 //! in cleartext, and the handshake sent `authorization: Basic <api key>` over the wire
-//! unencrypted. These tests stand up a local TCP listener and look at the first bytes the
+//! unencrypted. These tests stand up a local listener and look at the first bytes the
 //! client writes, so the transport is checked on the wire rather than inferred from config.
 
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use tokio::io::AsyncReadExt;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 const DUMMY_KEY: &str = "spice-rs-dummy-key-0000";
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// How long a test listener waits for the client to connect before the test fails.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
 fn fixture(name: &str) -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,33 +37,32 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Builds a client for `url` with a dummy API key, starts a query in the background, and
-/// returns the first bytes the client writes to the listener.
-async fn first_bytes_written(scheme: &str) -> Vec<u8> {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let url = format!("{scheme}://127.0.0.1:{port}");
+fn read_certs(name: &str) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_file_iter(fixture(name))
+        .expect("open cert")
+        .collect::<Result<_, _>>()
+        .expect("parse cert")
+}
 
-    let client = spiceai::ClientBuilder::new()
-        .flight_url(&url)
+/// Builds a client for `url` with a dummy API key on top of `builder`, and runs
+/// `SELECT 1` in the background. The task's output is the query's error, if it failed.
+async fn start_query(builder: spiceai::ClientBuilder, url: &str) -> JoinHandle<Option<String>> {
+    let client = builder
+        .flight_url(url)
         .api_key(DUMMY_KEY)
         .max_retries(0)
         .build()
         .await
         .unwrap_or_else(|e| panic!("{url}: build failed: {e}"));
-    let query = tokio::spawn(async move {
-        let _ = client.sql("SELECT 1").await;
-    });
+    tokio::spawn(async move { client.sql("SELECT 1").await.err().map(|e| e.to_string()) })
+}
 
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .unwrap_or_else(|_| panic!("{url}: the client never connected"))
-        .expect("accept");
-
+/// Reads what the client writes until it goes quiet: its opening flight (a ClientHello,
+/// or the HTTP/2 preface, SETTINGS and the Handshake HEADERS), after which it waits for
+/// the server.
+async fn read_until_quiet(socket: &mut (impl AsyncRead + Unpin), url: &str) -> Vec<u8> {
     let mut captured = Vec::new();
     let mut buf = [0u8; 4096];
-    // The client writes its opening flight (a ClientHello, or the HTTP/2 preface,
-    // SETTINGS and the Handshake HEADERS) and then waits for the server.
     while let Ok(Ok(n)) =
         tokio::time::timeout(Duration::from_millis(500), socket.read(&mut buf)).await
     {
@@ -66,8 +71,24 @@ async fn first_bytes_written(scheme: &str) -> Vec<u8> {
         }
         captured.extend_from_slice(&buf[..n]);
     }
-    query.abort();
     assert!(!captured.is_empty(), "{url}: the client wrote nothing");
+    captured
+}
+
+/// Starts a query against a local TCP listener at `scheme://127.0.0.1:<port>` and returns
+/// the first bytes the client writes.
+async fn first_bytes_written(scheme: &str) -> Vec<u8> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let url = format!("{scheme}://127.0.0.1:{port}");
+
+    let query = start_query(spiceai::ClientBuilder::new(), &url).await;
+    let (mut socket, _) = tokio::time::timeout(CONNECT_DEADLINE, listener.accept())
+        .await
+        .unwrap_or_else(|_| panic!("{url}: the client never connected"))
+        .expect("accept");
+    let captured = read_until_quiet(&mut socket, &url).await;
+    query.abort();
     captured
 }
 
@@ -112,18 +133,58 @@ async fn explicit_cleartext_schemes_still_speak_cleartext_http2() {
     }
 }
 
+/// A `unix:` Flight URL connects to the local socket at its path, as tonic did for it
+/// before scheme checking. A socket is local, so it carries cleartext HTTP/2.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_urls_connect_to_the_socket() {
+    let dir = std::env::temp_dir().join(format!("spice-rs-uds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create socket dir");
+    for (i, prefix) in ["unix://", "unix:", "UNIX://"].into_iter().enumerate() {
+        let path = dir.join(format!("flight-{i}.sock"));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind socket");
+        let url = format!("{prefix}{}", path.display());
+
+        let query = start_query(spiceai::ClientBuilder::new(), &url).await;
+        let (mut socket, _) = tokio::time::timeout(CONNECT_DEADLINE, listener.accept())
+            .await
+            .unwrap_or_else(|_| panic!("{url}: the client never connected"))
+            .expect("accept");
+        let bytes = read_until_quiet(&mut socket, &url).await;
+        query.abort();
+
+        assert!(
+            bytes.starts_with(H2_PREFACE),
+            "{url}: expected the HTTP/2 preface on the socket, got {:?}",
+            &bytes[..bytes.len().min(32)]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
 /// A URL whose scheme is missing or unknown fails at `build()`, and nothing is dialed.
 #[tokio::test]
 async fn unknown_and_missing_schemes_fail_at_build_without_dialing() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    for url in [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("grpc+tcp://127.0.0.1:{port}"),
-        format!("tls://127.0.0.1:{port}"),
-        format!("ftp://127.0.0.1:{port}"),
-        format!("://127.0.0.1:{port}"),
+    for (url, problem) in [
+        (format!("127.0.0.1:{port}"), "has no scheme"),
+        (format!("localhost:{port}"), "has no scheme"),
+        (
+            format!("grpc+tcp://127.0.0.1:{port}"),
+            "has an unsupported scheme",
+        ),
+        (
+            format!("tls://127.0.0.1:{port}"),
+            "has an unsupported scheme",
+        ),
+        (
+            format!("ftp://127.0.0.1:{port}"),
+            "has an unsupported scheme",
+        ),
+        (format!("://127.0.0.1:{port}"), "has an unsupported scheme"),
     ] {
         let result = spiceai::ClientBuilder::new()
             .flight_url(&url)
@@ -134,12 +195,7 @@ async fn unknown_and_missing_schemes_fail_at_build_without_dialing() {
             panic!("{url}: expected build() to fail");
         };
         let message = err.to_string();
-        assert!(
-            message.contains("has no scheme")
-                || message.contains("unsupported scheme")
-                || message.contains("invalid scheme"),
-            "{url}: {message}"
-        );
+        assert!(message.contains(problem), "{url}: {message}");
         assert!(!message.contains(DUMMY_KEY), "{url}: {message}");
     }
     let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
@@ -152,19 +208,12 @@ struct ServerView {
     plaintext: Vec<u8>,
 }
 
-fn read_pem_certs(path: &str) -> Vec<Vec<u8>> {
-    let file = std::fs::File::open(path).expect("open cert");
-    rustls_pemfile::certs(&mut BufReader::new(file)).expect("parse cert")
-}
-
-/// A one-shot TLS server that requires a client certificate signed by the test CA.
-fn spawn_mtls_server() -> (SocketAddr, std::thread::JoinHandle<ServerView>) {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-
+/// A TLS server configuration that requires a client certificate signed by the test CA.
+fn mtls_server_config() -> Arc<rustls::ServerConfig> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = rustls::RootCertStore::empty();
-    for der in read_pem_certs(&fixture("ca.pem")) {
-        roots.add(CertificateDer::from(der)).expect("add CA");
+    for cert in read_certs("ca.pem") {
+        roots.add(cert).expect("add CA");
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
@@ -172,28 +221,42 @@ fn spawn_mtls_server() -> (SocketAddr, std::thread::JoinHandle<ServerView>) {
     )
     .build()
     .expect("client verifier");
-    let certs = read_pem_certs(&fixture("server.pem"))
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect();
-    let key_file = std::fs::File::open(fixture("server.key")).expect("open key");
-    let key = rustls_pemfile::pkcs8_private_keys(&mut BufReader::new(key_file))
-        .expect("parse key")
-        .pop()
-        .expect("a PKCS#8 key");
+    let key = PrivateKeyDer::from_pem_file(fixture("server.key")).expect("parse key");
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
         .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
+        .with_single_cert(read_certs("server.pem"), key)
         .expect("server config");
     config.alpn_protocols = vec![b"h2".to_vec()];
-    let config = Arc::new(config);
+    Arc::new(config)
+}
 
+/// A one-shot TLS server. Its thread yields `None` if no client connects in time, so a
+/// client that never dials fails the test instead of hanging it.
+fn spawn_mtls_server(
+    config: Arc<rustls::ServerConfig>,
+) -> (SocketAddr, std::thread::JoinHandle<Option<ServerView>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
     let addr = listener.local_addr().expect("addr");
     let handle = std::thread::spawn(move || {
-        let (socket, _) = listener.accept().expect("accept");
+        let deadline = Instant::now() + CONNECT_DEADLINE;
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).expect("blocking socket");
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("read timeout");
@@ -215,10 +278,10 @@ fn spawn_mtls_server() -> (SocketAddr, std::thread::JoinHandle<ServerView>) {
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|cert| cert.as_ref().to_vec());
-        ServerView {
+        Some(ServerView {
             peer_certificate,
             plaintext,
-        }
+        })
     });
     (addr, handle)
 }
@@ -227,32 +290,27 @@ fn spawn_mtls_server() -> (SocketAddr, std::thread::JoinHandle<ServerView>) {
 /// server verifies the client's certificate, and HTTP/2 only appears inside the tunnel.
 #[tokio::test]
 async fn tls_schemes_preserve_custom_ca_and_mtls() {
-    let client_der = read_pem_certs(&fixture("client.pem"))
-        .pop()
-        .expect("client cert");
+    let config = mtls_server_config();
+    let client_der = read_certs("client.pem").pop().expect("client cert");
     for scheme in ["grpc+tls", "grpcs", "GRPC+TLS", "https"] {
-        let (addr, server) = spawn_mtls_server();
+        let (addr, server) = spawn_mtls_server(Arc::clone(&config));
         let url = format!("{scheme}://127.0.0.1:{}", addr.port());
-        let client = spiceai::ClientBuilder::new()
-            .flight_url(&url)
-            .api_key(DUMMY_KEY)
-            .max_retries(0)
+        let builder = spiceai::ClientBuilder::new()
             .tls_ca_certificate_file(&fixture("ca.pem"))
             .tls_client_certificate_file(&fixture("client.pem"))
-            .tls_client_key_file(&fixture("client.key"))
-            .build()
-            .await
-            .unwrap_or_else(|e| panic!("{url}: build failed: {e}"));
-        let query = tokio::spawn(async move {
-            let _ = client.sql("SELECT 1").await;
-        });
+            .tls_client_key_file(&fixture("client.key"));
+        let query = start_query(builder, &url).await;
         let view = tokio::task::spawn_blocking(move || server.join().expect("server thread"))
             .await
             .expect("join");
+        let Some(view) = view else {
+            let outcome = tokio::time::timeout(Duration::from_secs(5), query).await;
+            panic!("{scheme}: the client never connected; query outcome: {outcome:?}");
+        };
         query.abort();
 
         assert!(
-            view.peer_certificate.as_deref() == Some(client_der.as_slice()),
+            view.peer_certificate.as_deref() == Some(client_der.as_ref()),
             "{scheme}: the server did not receive the configured client certificate \
              (received one: {})",
             view.peer_certificate.is_some()

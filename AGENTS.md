@@ -187,7 +187,7 @@ ConnectionFailed { endpoint: String, source: tonic::transport::Error },
 ## Gotchas
 
 1. Don't use `stream!` macro - breaks rust-analyzer
-2. Workspace uses Rust edition 2024
+2. Workspace uses Rust edition 2024; the minimum supported Rust version is 1.96.1 (`rust-version` in `Cargo.toml`, pinned in `rust-toolchain.toml`)
 3. Integration tests need `SCP_SPICEAI_TPCH_API_KEY` environment variable
 4. Local tests require a running Spice runtime at `localhost:50051`
 5. Use `rustls` with `aws-lc-rs` crypto provider (not ring by default)
