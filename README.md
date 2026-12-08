@@ -10,6 +10,8 @@ Add the SDK:
 cargo add spiceai
 ```
 
+The SDK requires Rust 1.96.1 or later.
+
 ## Usage
 
 ### Query a local Spice runtime

@@ -23,7 +23,7 @@ jobs:
         # dtolnay/rust-toolchain (pinned 2026-06-30)
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
-          toolchain: 1.93.1
+          toolchain: 1.96.1
           components: rustfmt
 
       - name: Check formatting
@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain:
-          - 1.93.1
+          - 1.96.1
           - beta
           - nightly
     steps:
@@ -45,8 +45,9 @@ jobs:
 
       - name: Install Rust toolchain
         # dtolnay/rust-toolchain (pinned 2026-06-30). Replaces the archived
-        # actions-rs/toolchain (Node 20, deprecated). The concrete version is
-        # governed by rust-toolchain.toml (channel = "1.93.1").
+        # actions-rs/toolchain (Node 20, deprecated). rust-toolchain.toml pins
+        # 1.96.1 and overrides `rustup default`, so the cargo steps below set
+        # RUSTUP_TOOLCHAIN to run on the toolchain this matrix cell names.
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -59,6 +60,8 @@ jobs:
         run: cargo clippy
           --all-features
           --message-format=json | clippy-sarif | tee rust-clippy-results.sarif | sarif-fmt
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
         continue-on-error: true
 
       - name: Upload analysis results to GitHub
@@ -79,19 +82,19 @@ jobs:
             ubuntu-latest,
             ubuntu-24.04,
             macos-latest,
-            macos-14,
+            macos-15,
             windows-latest,
             windows-2022,
           ]
         toolchain:
-          - 1.93.1
+          - 1.96.1
           - beta
         exclude:
           # macOS install step is flaky and macOS + beta is the least-valuable
           # matrix cell; skip it rather than chase the flake.
           - os: macos-latest
             toolchain: beta
-          - os: macos-14
+          - os: macos-15
             toolchain: beta
     steps:
       # actions/checkout v4.2.2
@@ -99,8 +102,9 @@ jobs:
 
       - name: Install Rust toolchain
         # dtolnay/rust-toolchain (pinned 2026-06-30). Replaces the archived
-        # actions-rs/toolchain (Node 20, deprecated). The concrete version is
-        # governed by rust-toolchain.toml (channel = "1.93.1").
+        # actions-rs/toolchain (Node 20, deprecated). rust-toolchain.toml pins
+        # 1.96.1 and overrides `rustup default`, so the cargo steps below set
+        # RUSTUP_TOOLCHAIN to run on the toolchain this matrix cell names.
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
         with:
           toolchain: ${{ matrix.toolchain }}
@@ -108,6 +112,8 @@ jobs:
 
       - name: Cargo clippy
         run: cargo clippy --all-features
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
 
       - name: Install Spice (https://install.spiceai.org) (Linux)
         if: startsWith(matrix.os, 'ubuntu')
@@ -204,6 +210,7 @@ jobs:
       - name: Run tests
         run: cargo test
         env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
           SCP_SPICEAI_TPCH_API_KEY: ${{ secrets.SCP_SPICEAI_TPCH_API_KEY }}
 
       - name: Stop spice and check logs
