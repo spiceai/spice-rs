@@ -288,8 +288,17 @@ mod tests {
         let trip_longer_than =
             "SELECT COUNT(*) FROM taxi_trips WHERE tpep_dropoff_datetime - tpep_pickup_datetime > ";
         let on_day = "SELECT COUNT(*) FROM taxi_trips WHERE CAST(tpep_pickup_datetime AS DATE) = ";
-        let before_time_of_day =
-            "SELECT COUNT(*) FROM taxi_trips WHERE CAST(tpep_pickup_datetime AS TIME) < ";
+        // Inline rows instead of taxi_trips: on Spice v2.4+ a filter on
+        // CAST(<timestamp column> AS TIME) over a Cayenne or Parquet table
+        // returns no rows, literal or bound (spiceai/spiceai#16634). The rows
+        // straddle 06:00 by a microsecond, so the bound time must match the
+        // literal exactly at the boundary.
+        let before_time_of_day = "SELECT COUNT(*) FROM (VALUES \
+            (TIMESTAMP '2024-01-15 05:59:59.999999'), \
+            (TIMESTAMP '2024-01-15 06:00:00'), \
+            (TIMESTAMP '2024-01-15 06:00:00.000001'), \
+            (TIMESTAMP '2024-01-15 23:59:59')) AS t(ts) \
+            WHERE CAST(ts AS TIME) < ";
 
         let cases: Vec<(&str, &str, &str, QueryParameter)> = vec![
             (
