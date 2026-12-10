@@ -54,10 +54,11 @@ jobs:
           components: clippy
 
       - name: Install required cargo
-        run: cargo install clippy-sarif sarif-fmt
+        run: cargo install --locked clippy-sarif sarif-fmt
 
       - name: Run rust-clippy
         run: cargo clippy
+          --locked
           --all-features
           --message-format=json | clippy-sarif | tee rust-clippy-results.sarif | sarif-fmt
         env:
@@ -111,7 +112,7 @@ jobs:
           components: clippy
 
       - name: Cargo clippy
-        run: cargo clippy --all-features
+        run: cargo clippy --locked --all-features
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
 
@@ -208,7 +209,7 @@ jobs:
         shell: pwsh
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
           SCP_SPICEAI_TPCH_API_KEY: ${{ secrets.SCP_SPICEAI_TPCH_API_KEY }}
