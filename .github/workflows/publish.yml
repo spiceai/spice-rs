@@ -30,7 +30,7 @@ jobs:
       id-token: write # Required for OIDC token exchange with crates.io
     steps:
       # actions/checkout v4.2.2
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
 
@@ -133,7 +133,7 @@ jobs:
 
       # rust-lang/crates-io-auth-action v1.0.1
       # https://github.com/rust-lang/crates-io-auth-action/releases/tag/v1.0.1
-      - uses: rust-lang/crates-io-auth-action@v1.0.1
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
         id: auth
         if: ${{ steps.preflight.outputs.should_publish == 'true' }}
 
