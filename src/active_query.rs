@@ -1,7 +1,7 @@
 //! Listing and cancelling *synchronous* queries running on the runtime.
 //!
 //! This is distinct from the async query jobs in [`crate::query`]. A synchronous
-//! query is one started by [`Client::sql()`](crate::Client::sql), FlightSQL,
+//! query is one started by [`Client::sql()`](crate::Client::sql), Flight SQL,
 //! `/v1/sql`, NSQL, or `/v1/search` — it streams results back on the connection
 //! that started it. Async jobs are submitted with
 //! [`Client::query()`](crate::Client::query), are polled for completion, and
@@ -195,7 +195,7 @@ mod tests {
         let list: ActiveQueryList =
             serde_json::from_str(r#"{"queries":[],"total_count":0}"#).expect("deserialize list");
         assert_eq!(list.total_count, 0);
-        assert!(list.queries.is_empty());
+        assert!(list.queries.is_empty(), "{:?}", list.queries);
     }
 
     #[test]

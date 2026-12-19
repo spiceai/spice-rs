@@ -1,18 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, BinaryArray, Float64Array, Int32Array, StringArray};
     use arrow::compute::concat_batches;
-    use arrow::datatypes::{
-        DataType::{Binary, Float64, Int32, Utf8},
-        Field, Schema,
-    };
-    use arrow::record_batch::RecordBatch;
-    use arrow::util::pretty::pretty_format_batches;
     use futures::stream::StreamExt;
-    use spiceai::{Client, ClientBuilder, QueryParameters};
+    use spiceai::{Client, ClientBuilder};
     use std::env;
     use std::path::Path;
-    use std::sync::Arc;
 
     /// The Spice.ai Cloud API key the cloud tests query with, or `None` when no
     /// credential is available.
@@ -72,488 +64,491 @@ mod tests {
         let _spice_client = cloud_client_or_skip!();
     }
 
-    async fn new_local_client() -> Client {
-        ClientBuilder::new()
-            .build()
-            .await
-            .expect("Failed to create client")
-    }
-
-    pub fn create_param_batch() -> RecordBatch {
-        let fields = vec![
-            Arc::new(Field::new("$1", Int32, true)),
-            Arc::new(Field::new("$2", Float64, true)),
-        ];
-        let columns = vec![
-            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
-            Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
-        ];
-
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .expect("Failed to create RecordBatch")
-    }
-
-    pub fn create_string_binary_param_batch() -> RecordBatch {
-        let fields = vec![
-            Arc::new(Field::new("$1", Utf8, true)),
-            Arc::new(Field::new("$2", Binary, true)),
-        ];
-        let columns = vec![
-            Arc::new(StringArray::from(vec![Some("taxi")])) as ArrayRef,
-            Arc::new(BinaryArray::from(vec![Some(b"cab".as_slice())])) as ArrayRef,
-        ];
-
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .expect("Failed to create RecordBatch")
-    }
-
-    fn get_expected_result() -> String {
-        String::from(
-            "+----------+----------------------+-------------+\n| VendorID | tpep_pickup_datetime | fare_amount |\n+----------+----------------------+-------------+\n| 1        | 2024-01-03T13:34:41  | 1.5         |\n| 1        | 2024-01-06T14:49:10  | 2.0         |\n| 1        | 2024-01-16T07:28:44  | 2.0         |\n| 1        | 2024-01-18T02:11:51  | 2.0         |\n| 1        | 2024-01-18T17:47:40  | 2.0         |\n+----------+----------------------+-------------+",
-        )
-    }
-
-    // skip on Windows as we do not provide a spice runtime for Windows
+    /// Tests against a local Spice runtime at `localhost:50051`, with their helpers.
+    ///
+    /// Skipped on Windows, as we do not provide a Spice runtime for Windows. The gate is
+    /// on the module rather than on each test, so the helpers are compiled out with the
+    /// tests instead of being left unused.
     #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        match spice_client
-            .sql("SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;")
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                // Read back RecordBatches
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
-                        }
-                    }
-                }
-                let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
-                let formatted = format!("{}", pretty_format_batches(&[batch_concat.clone()]).expect("Failed to format batches"));
-                assert_eq!(batch_concat.num_columns(), 3);
-                assert_eq!(batch_concat.num_rows(), 5);
-                assert_eq!(formatted, get_expected_result());
-            }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
+    mod local {
+        use arrow::array::{ArrayRef, BinaryArray, Float64Array, Int32Array, StringArray};
+        use arrow::compute::concat_batches;
+        use arrow::datatypes::{
+            DataType::{Binary, Float64, Int32, Utf8},
+            Field, Schema,
         };
-    }
+        use arrow::record_batch::RecordBatch;
+        use arrow::util::pretty::pretty_format_batches;
+        use futures::stream::StreamExt;
+        use spiceai::{Client, ClientBuilder, QueryParameters};
+        use std::sync::Arc;
 
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_params() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        let params = create_param_batch();
-        match spice_client
-            .sql_with_params(
-                "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == $1 and fare_amount > $2 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
-                Some(params),
-            )
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                // Read back RecordBatches
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
-                        }
-                    }
-                }
-                let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
-                let formatted = format!("{}", pretty_format_batches(&[batch_concat.clone()]).expect("Failed to format batches"));
-                assert_eq!(batch_concat.num_columns(), 3);
-                assert_eq!(batch_concat.num_rows(), 5);
-                assert_eq!(formatted, get_expected_result());
-            }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
-        };
-    }
-
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_bindings() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        match spice_client
-            .sql_with_bindings(
-                "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == $1 and fare_amount > $2 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
-                QueryParameters::new().push(1_i32).push(1.0_f64),
-            )
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
-                        }
-                    }
-                }
-                let batch_concat = concat_batches(&batches[0].schema(), &batches)
-                    .expect("Failed to concat batches");
-                let formatted = format!(
-                    "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
-                        .expect("Failed to format batches")
-                );
-                assert_eq!(batch_concat.num_columns(), 3);
-                assert_eq!(batch_concat.num_rows(), 5);
-                assert_eq!(formatted, get_expected_result());
-            }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
-        };
-    }
-
-    /// Runs a `COUNT(*)` query, with `params` bound when given, and returns
-    /// the count.
-    #[cfg(not(target_os = "windows"))]
-    async fn local_count(client: &Client, sql: &str, params: Option<QueryParameters>) -> i64 {
-        let mut stream = match params {
-            Some(params) => client.sql_with_bindings(sql, params).await,
-            None => client.sql(sql).await,
+        async fn new_local_client() -> Client {
+            ClientBuilder::new()
+                .build()
+                .await
+                .expect("Failed to create client")
         }
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-        let mut batches = Vec::new();
-        while let Some(batch) = stream.next().await {
-            batches.push(batch.unwrap_or_else(|e| panic!("{sql}: {e}")));
+
+        pub fn create_param_batch() -> RecordBatch {
+            let fields = vec![
+                Arc::new(Field::new("$1", Int32, true)),
+                Arc::new(Field::new("$2", Float64, true)),
+            ];
+            let columns = vec![
+                Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+            ];
+
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+                .expect("Failed to create RecordBatch")
         }
-        let batch =
-            concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
-        batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<arrow::array::Int64Array>()
-            .expect("COUNT(*) is Int64")
-            .value(0)
-    }
 
-    /// Each temporal binding must select exactly the rows its SQL literal
-    /// selects, so the runtime accepts the bound Arrow type and casts it to
-    /// the value the conversion promises.
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_temporal_bindings_match_literals() {
-        use spiceai::QueryParameter;
-        use spiceai::chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
-        use std::time::{Duration, UNIX_EPOCH};
+        pub fn create_string_binary_param_batch() -> RecordBatch {
+            let fields = vec![
+                Arc::new(Field::new("$1", Utf8, true)),
+                Arc::new(Field::new("$2", Binary, true)),
+            ];
+            let columns = vec![
+                Arc::new(StringArray::from(vec![Some("taxi")])) as ArrayRef,
+                Arc::new(BinaryArray::from(vec![Some(b"cab".as_slice())])) as ArrayRef,
+            ];
 
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let client = new_local_client().await;
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+                .expect("Failed to create RecordBatch")
+        }
 
-        let midnight = NaiveDate::from_ymd_opt(2024, 1, 15)
-            .expect("valid date")
-            .and_hms_opt(0, 0, 0)
-            .expect("valid time");
-        let utc_midnight = Utc
-            .with_ymd_and_hms(2024, 1, 15, 0, 0, 0)
-            .single()
-            .expect("an unambiguous instant");
-        let system_midnight = UNIX_EPOCH + Duration::from_secs(1_705_276_800);
+        fn get_expected_result() -> String {
+            String::from(
+                "+----------+----------------------+-------------+\n| VendorID | tpep_pickup_datetime | fare_amount |\n+----------+----------------------+-------------+\n| 1        | 2024-01-03T13:34:41  | 1.5         |\n| 1        | 2024-01-06T14:49:10  | 2.0         |\n| 1        | 2024-01-16T07:28:44  | 2.0         |\n| 1        | 2024-01-18T02:11:51  | 2.0         |\n| 1        | 2024-01-18T17:47:40  | 2.0         |\n+----------+----------------------+-------------+",
+            )
+        }
 
-        let since = "SELECT COUNT(*) FROM taxi_trips WHERE tpep_pickup_datetime >= ";
-        let trip_longer_than =
-            "SELECT COUNT(*) FROM taxi_trips WHERE tpep_dropoff_datetime - tpep_pickup_datetime > ";
-        let on_day = "SELECT COUNT(*) FROM taxi_trips WHERE CAST(tpep_pickup_datetime AS DATE) = ";
-        // Inline rows instead of taxi_trips: on Spice v2.4+ a filter on
-        // CAST(<timestamp column> AS TIME) over a Cayenne or Parquet table
-        // returns no rows, literal or bound (spiceai/spiceai#16634). The rows
-        // straddle 06:00 by a microsecond, so the bound time must match the
-        // literal exactly at the boundary.
-        let before_time_of_day = "SELECT COUNT(*) FROM (VALUES \
-            (TIMESTAMP '2024-01-15 05:59:59.999999'), \
-            (TIMESTAMP '2024-01-15 06:00:00'), \
-            (TIMESTAMP '2024-01-15 06:00:00.000001'), \
-            (TIMESTAMP '2024-01-15 23:59:59')) AS t(ts) \
-            WHERE CAST(ts AS TIME) < ";
-
-        let cases: Vec<(&str, &str, &str, QueryParameter)> = vec![
-            (
-                "NaiveDateTime",
-                since,
-                "TIMESTAMP '2024-01-15 00:00:00'",
-                QueryParameter::try_from(midnight).expect("in range"),
-            ),
-            (
-                "DateTime<Utc>",
-                since,
-                "TIMESTAMP '2024-01-15 00:00:00'",
-                QueryParameter::try_from(utc_midnight).expect("in range"),
-            ),
-            (
-                "SystemTime",
-                since,
-                "TIMESTAMP '2024-01-15 00:00:00'",
-                QueryParameter::try_from(system_midnight).expect("in range"),
-            ),
-            (
-                "std::time::Duration",
-                trip_longer_than,
-                "INTERVAL '30 minutes'",
-                QueryParameter::try_from(Duration::from_secs(30 * 60)).expect("in range"),
-            ),
-            (
-                "TimeDelta",
-                trip_longer_than,
-                "INTERVAL '30 minutes'",
-                QueryParameter::try_from(TimeDelta::minutes(30)).expect("in range"),
-            ),
-            (
-                "NaiveDate",
-                on_day,
-                "DATE '2024-01-15'",
-                NaiveDate::from_ymd_opt(2024, 1, 15)
-                    .expect("valid date")
-                    .into(),
-            ),
-            (
-                "NaiveTime",
-                before_time_of_day,
-                "TIME '06:00:00'",
-                QueryParameter::try_from(NaiveTime::from_hms_opt(6, 0, 0).expect("valid time"))
-                    .expect("not a leap second"),
-            ),
-        ];
-
-        for (name, prefix, literal, param) in cases {
-            let expected = local_count(&client, &format!("{prefix}{literal}"), None).await;
-            assert!(
-                expected > 0,
-                "{name}: the literal query selects no rows, so the comparison proves nothing"
+        #[tokio::test]
+        async fn test_local_query() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
             );
-            let bound = local_count(
-                &client,
-                &format!("{prefix}$1"),
-                Some(QueryParameters::new().push(param)),
-            )
-            .await;
-            assert_eq!(bound, expected, "{name} bound as $1 vs {literal}");
+            let spice_client = new_local_client().await;
+            match spice_client
+                .sql("SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;")
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    // Read back RecordBatches
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
+                        }
+                    }
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
+                    let formatted = format!("{}", pretty_format_batches(std::slice::from_ref(&batch_concat)).expect("Failed to format batches"));
+                    assert_eq!(batch_concat.num_columns(), 3);
+                    assert_eq!(batch_concat.num_rows(), 5);
+                    assert_eq!(formatted, get_expected_result());
+                }
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
+            }
         }
-    }
 
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_params_none() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        match spice_client
-            .sql_with_params(
-                "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
-                None,
-            )
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
+        #[tokio::test]
+        async fn test_local_query_with_params() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            let params = create_param_batch();
+            match spice_client
+                .sql_with_params(
+                    "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == $1 and fare_amount > $2 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
+                    Some(params),
+                )
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    // Read back RecordBatches
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
                         }
                     }
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
+                    let formatted = format!("{}", pretty_format_batches(std::slice::from_ref(&batch_concat)).expect("Failed to format batches"));
+                    assert_eq!(batch_concat.num_columns(), 3);
+                    assert_eq!(batch_concat.num_rows(), 5);
+                    assert_eq!(formatted, get_expected_result());
                 }
-                let batch_concat = concat_batches(&batches[0].schema(), &batches)
-                    .expect("Failed to concat batches");
-                let formatted = format!(
-                    "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
-                        .expect("Failed to format batches")
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn test_local_query_with_bindings() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            match spice_client
+                .sql_with_bindings(
+                    "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == $1 and fare_amount > $2 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
+                    QueryParameters::new().push(1_i32).push(1.0_f64),
+                )
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
+                        }
+                    }
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches)
+                        .expect("Failed to concat batches");
+                    let formatted = format!(
+                        "{}",
+                        pretty_format_batches(std::slice::from_ref(&batch_concat))
+                            .expect("Failed to format batches")
+                    );
+                    assert_eq!(batch_concat.num_columns(), 3);
+                    assert_eq!(batch_concat.num_rows(), 5);
+                    assert_eq!(formatted, get_expected_result());
+                }
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
+            }
+        }
+
+        /// Runs a `COUNT(*)` query, with `params` bound when given, and returns
+        /// the count.
+        async fn local_count(client: &Client, sql: &str, params: Option<QueryParameters>) -> i64 {
+            let mut stream = match params {
+                Some(params) => client.sql_with_bindings(sql, params).await,
+                None => client.sql(sql).await,
+            }
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                batches.push(batch.unwrap_or_else(|e| panic!("{sql}: {e}")));
+            }
+            let batch =
+                concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .expect("COUNT(*) is Int64")
+                .value(0)
+        }
+
+        /// Each temporal binding must select exactly the rows its SQL literal
+        /// selects, so the runtime accepts the bound Arrow type and casts it to
+        /// the value the conversion promises.
+        #[tokio::test]
+        async fn test_local_temporal_bindings_match_literals() {
+            use spiceai::QueryParameter;
+            use spiceai::chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
+            use std::time::{Duration, SystemTime};
+
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let client = new_local_client().await;
+
+            let midnight = NaiveDate::from_ymd_opt(2024, 1, 15)
+                .expect("valid date")
+                .and_hms_opt(0, 0, 0)
+                .expect("valid time");
+            let utc_midnight = Utc
+                .with_ymd_and_hms(2024, 1, 15, 0, 0, 0)
+                .single()
+                .expect("an unambiguous instant");
+            let system_midnight = SystemTime::from(utc_midnight);
+
+            let since = "SELECT COUNT(*) FROM taxi_trips WHERE tpep_pickup_datetime >= ";
+            let trip_longer_than = "SELECT COUNT(*) FROM taxi_trips WHERE tpep_dropoff_datetime - tpep_pickup_datetime > ";
+            let on_day =
+                "SELECT COUNT(*) FROM taxi_trips WHERE CAST(tpep_pickup_datetime AS DATE) = ";
+            // Inline rows instead of taxi_trips: on Spice v2.4+ a filter on
+            // CAST(<timestamp column> AS TIME) over a Cayenne or Parquet table
+            // returns no rows, literal or bound (spiceai/spiceai#16634). The rows
+            // straddle 06:00 by a microsecond, so the bound time must match the
+            // literal exactly at the boundary.
+            let before_time_of_day = "SELECT COUNT(*) FROM (VALUES \
+                (TIMESTAMP '2024-01-15 05:59:59.999999'), \
+                (TIMESTAMP '2024-01-15 06:00:00'), \
+                (TIMESTAMP '2024-01-15 06:00:00.000001'), \
+                (TIMESTAMP '2024-01-15 23:59:59')) AS t(ts) \
+                WHERE CAST(ts AS TIME) < ";
+
+            let cases: Vec<(&str, &str, &str, QueryParameter)> = vec![
+                (
+                    "NaiveDateTime",
+                    since,
+                    "TIMESTAMP '2024-01-15 00:00:00'",
+                    QueryParameter::try_from(midnight).expect("in range"),
+                ),
+                (
+                    "DateTime<Utc>",
+                    since,
+                    "TIMESTAMP '2024-01-15 00:00:00'",
+                    QueryParameter::try_from(utc_midnight).expect("in range"),
+                ),
+                (
+                    "SystemTime",
+                    since,
+                    "TIMESTAMP '2024-01-15 00:00:00'",
+                    QueryParameter::try_from(system_midnight).expect("in range"),
+                ),
+                (
+                    "std::time::Duration",
+                    trip_longer_than,
+                    "INTERVAL '30 minutes'",
+                    QueryParameter::try_from(Duration::from_mins(30)).expect("in range"),
+                ),
+                (
+                    "TimeDelta",
+                    trip_longer_than,
+                    "INTERVAL '30 minutes'",
+                    QueryParameter::try_from(TimeDelta::minutes(30)).expect("in range"),
+                ),
+                (
+                    "NaiveDate",
+                    on_day,
+                    "DATE '2024-01-15'",
+                    NaiveDate::from_ymd_opt(2024, 1, 15)
+                        .expect("valid date")
+                        .into(),
+                ),
+                (
+                    "NaiveTime",
+                    before_time_of_day,
+                    "TIME '06:00:00'",
+                    QueryParameter::try_from(NaiveTime::from_hms_opt(6, 0, 0).expect("valid time"))
+                        .expect("not a leap second"),
+                ),
+            ];
+
+            for (name, prefix, literal, param) in cases {
+                let expected = local_count(&client, &format!("{prefix}{literal}"), None).await;
+                assert!(
+                    expected > 0,
+                    "{name}: the literal query selects no rows, so the comparison proves nothing"
                 );
-                assert_eq!(batch_concat.num_columns(), 3);
-                assert_eq!(batch_concat.num_rows(), 5);
-                assert_eq!(formatted, get_expected_result());
+                let bound = local_count(
+                    &client,
+                    &format!("{prefix}$1"),
+                    Some(QueryParameters::new().push(param)),
+                )
+                .await;
+                assert_eq!(bound, expected, "{name} bound as $1 vs {literal}");
             }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
-        };
-    }
+        }
 
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_empty_bindings() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        match spice_client
-            .sql_with_bindings(
-                "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
-                QueryParameters::new(),
-            )
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
-                        }
-                    }
-                }
-                let batch_concat = concat_batches(&batches[0].schema(), &batches)
-                    .expect("Failed to concat batches");
-                let formatted = format!(
-                    "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
-                        .expect("Failed to format batches")
-                );
-                assert_eq!(batch_concat.num_columns(), 3);
-                assert_eq!(batch_concat.num_rows(), 5);
-                assert_eq!(formatted, get_expected_result());
-            }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
-        };
-    }
-
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_string_and_binary_bindings() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        match spice_client
-            .sql_with_bindings(
-                "SELECT $1 AS text_value, $2 AS bytes_value",
-                QueryParameters::new().push("taxi").push(b"cab".as_slice()),
-            )
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
+        #[tokio::test]
+        async fn test_local_query_with_params_none() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            match spice_client
+                .sql_with_params(
+                    "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
+                    None,
+                )
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
                         }
                     }
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches)
+                        .expect("Failed to concat batches");
+                    let formatted = format!(
+                        "{}",
+                        pretty_format_batches(std::slice::from_ref(&batch_concat))
+                            .expect("Failed to format batches")
+                    );
+                    assert_eq!(batch_concat.num_columns(), 3);
+                    assert_eq!(batch_concat.num_rows(), 5);
+                    assert_eq!(formatted, get_expected_result());
                 }
-
-                let batch_concat = concat_batches(&batches[0].schema(), &batches)
-                    .expect("Failed to concat batches");
-                assert_eq!(batch_concat.num_columns(), 2);
-                assert_eq!(batch_concat.num_rows(), 1);
-
-                let text_values = batch_concat
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("text_value should be Utf8");
-                assert_eq!(text_values.value(0), "taxi");
-
-                let binary_values = batch_concat
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .expect("bytes_value should be Binary");
-                assert_eq!(binary_values.value(0), b"cab");
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
             }
-            Err(e) => {
-                panic!("Error: {e}");
-            }
-        };
-    }
+        }
 
-    // skip on Windows as we do not provide a spice runtime for Windows
-    #[cfg(not(target_os = "windows"))]
-    #[tokio::test]
-    async fn test_local_query_with_string_and_binary_params() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-        let spice_client = new_local_client().await;
-        let params = create_string_binary_param_batch();
-        match spice_client
-            .sql_with_params("SELECT $1 AS text_value, $2 AS bytes_value", Some(params))
-            .await
-        {
-            Ok(mut flight_data_stream) => {
-                let mut batches = Vec::new();
-                while let Some(batch) = flight_data_stream.next().await {
-                    match batch {
-                        Ok(batch) => {
-                            batches.push(batch);
-                        }
-                        Err(e) => {
-                            panic!("Error: {e}")
+        #[tokio::test]
+        async fn test_local_query_with_empty_bindings() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            match spice_client
+                .sql_with_bindings(
+                    "SELECT VendorID, tpep_pickup_datetime, fare_amount FROM taxi_trips WHERE VendorID == 1 and fare_amount > 1.0 ORDER BY fare_amount, tpep_pickup_datetime LIMIT 5;",
+                    QueryParameters::new(),
+                )
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
                         }
                     }
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches)
+                        .expect("Failed to concat batches");
+                    let formatted = format!(
+                        "{}",
+                        pretty_format_batches(std::slice::from_ref(&batch_concat))
+                            .expect("Failed to format batches")
+                    );
+                    assert_eq!(batch_concat.num_columns(), 3);
+                    assert_eq!(batch_concat.num_rows(), 5);
+                    assert_eq!(formatted, get_expected_result());
                 }
-
-                let batch_concat = concat_batches(&batches[0].schema(), &batches)
-                    .expect("Failed to concat batches");
-                assert_eq!(batch_concat.num_columns(), 2);
-                assert_eq!(batch_concat.num_rows(), 1);
-
-                let text_values = batch_concat
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("text_value should be Utf8");
-                assert_eq!(text_values.value(0), "taxi");
-
-                let binary_values = batch_concat
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<BinaryArray>()
-                    .expect("bytes_value should be Binary");
-                assert_eq!(binary_values.value(0), b"cab");
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
             }
-            Err(e) => {
-                panic!("Error: {e}");
+        }
+
+        #[tokio::test]
+        async fn test_local_query_with_string_and_binary_bindings() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            match spice_client
+                .sql_with_bindings(
+                    "SELECT $1 AS text_value, $2 AS bytes_value",
+                    QueryParameters::new().push("taxi").push(b"cab".as_slice()),
+                )
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
+                        }
+                    }
+
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches)
+                        .expect("Failed to concat batches");
+                    assert_eq!(batch_concat.num_columns(), 2);
+                    assert_eq!(batch_concat.num_rows(), 1);
+
+                    let text_values = batch_concat
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("text_value should be Utf8");
+                    assert_eq!(text_values.value(0), "taxi");
+
+                    let binary_values = batch_concat
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .expect("bytes_value should be Binary");
+                    assert_eq!(binary_values.value(0), b"cab");
+                }
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
             }
-        };
+        }
+
+        #[tokio::test]
+        async fn test_local_query_with_string_and_binary_params() {
+            let _ = rustls::crypto::CryptoProvider::install_default(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            );
+            let spice_client = new_local_client().await;
+            let params = create_string_binary_param_batch();
+            match spice_client
+                .sql_with_params("SELECT $1 AS text_value, $2 AS bytes_value", Some(params))
+                .await
+            {
+                Ok(mut flight_data_stream) => {
+                    let mut batches = Vec::new();
+                    while let Some(batch) = flight_data_stream.next().await {
+                        match batch {
+                            Ok(batch) => {
+                                batches.push(batch);
+                            }
+                            Err(e) => {
+                                panic!("Error: {e}")
+                            }
+                        }
+                    }
+
+                    let batch_concat = concat_batches(&batches[0].schema(), &batches)
+                        .expect("Failed to concat batches");
+                    assert_eq!(batch_concat.num_columns(), 2);
+                    assert_eq!(batch_concat.num_rows(), 1);
+
+                    let text_values = batch_concat
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("text_value should be Utf8");
+                    assert_eq!(text_values.value(0), "taxi");
+
+                    let binary_values = batch_concat
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<BinaryArray>()
+                        .expect("bytes_value should be Binary");
+                    assert_eq!(binary_values.value(0), b"cab");
+                }
+                Err(e) => {
+                    panic!("Error: {e}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -574,7 +569,7 @@ mod tests {
                         Err(e) => {
                             panic!("Error: {e}")
                         }
-                    };
+                    }
                 }
                 let batch_concat = concat_batches(&batches[0].schema(), &batches)
                     .expect("Failed to concat batches");
@@ -584,7 +579,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     #[tokio::test]
@@ -607,7 +602,7 @@ mod tests {
                         Err(e) => {
                             panic!("Error: {e}")
                         }
-                    };
+                    }
                 }
                 assert_eq!(total_rows, 10000);
                 assert_ne!(num_batches, 1);
@@ -615,7 +610,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     /// Test querying integer and string types from the nation table
@@ -641,7 +636,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying decimal types from the orders table
@@ -667,7 +662,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying date types from the orders table
@@ -693,7 +688,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying multiple decimal columns from the lineitem table
@@ -719,7 +714,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 20);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying multiple date columns from the lineitem table
@@ -747,7 +742,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 15);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test aggregation query with GROUP BY
@@ -773,7 +768,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with SUM aggregation on decimal columns
@@ -799,7 +794,7 @@ mod tests {
                 assert!(batch_concat.num_rows() >= 1);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with JOIN between tables
@@ -824,7 +819,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the region table (small reference table)
@@ -850,7 +845,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the supplier table with decimal (acctbal) type
@@ -876,7 +871,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the part table with various types
@@ -902,7 +897,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the partsupp table
@@ -930,7 +925,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with calculated/derived columns
@@ -955,7 +950,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with WHERE clause filtering
@@ -981,6 +976,6 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 }

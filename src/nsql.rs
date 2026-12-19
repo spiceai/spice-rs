@@ -38,6 +38,10 @@ pub const NSQL_CONTEXT_MAX_LIMIT: usize = 100;
 /// Media type that makes the runtime generate SQL without executing it.
 pub(crate) const NSQL_SQL_MEDIA_TYPE: &str = "application/sql";
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -466,7 +470,11 @@ mod tests {
         .expect("deserialize");
 
         assert!(response.is_empty());
-        assert!(response.schema.fields.is_empty());
+        assert!(
+            response.schema.fields.is_empty(),
+            "{:?}",
+            response.schema.fields
+        );
         assert_eq!(response.sql, "SELECT 1 WHERE false");
         assert_eq!(response.into_iter().count(), 0);
     }

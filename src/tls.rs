@@ -21,6 +21,14 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a PING may go unacknowledged before the connection is treated as dead.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Returns the root certificates in the platform's native store as one PEM bundle.
+///
+/// Certificates the store cannot load are skipped.
+///
+/// # Errors
+///
+/// Returns an error only if writing the bundle to memory fails, which does not happen in
+/// practice.
 pub fn system_tls_certificate() -> Result<tonic::transport::Certificate, GenericError> {
     // Load root certificates found in the platform's native certificate store.
     // Use the same pem format as spiceai cloud connector: https://github.com/spiceai/spiceai/blob/571007c4be89a2a9892e3bd0eb43f8bd28464a69/crates/flight_client/src/tls.rs#L47
@@ -238,18 +246,20 @@ pub(crate) fn describe_url(kind: &str, url: &str) -> String {
     };
     let scheme = uri
         .scheme_str()
-        .map(|scheme| format!("{scheme}://"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |scheme| format!("{scheme}://"));
     let port = uri
         .port_u16()
-        .map(|port| format!(":{port}"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |port| format!(":{port}"));
     format!("{kind} `{scheme}{host}{port}`")
 }
 
 /// Creates a new TLS-enabled Flight channel.
 ///
 /// Equivalent to `FlightChannelBuilder::new(url).build()`.
+///
+/// # Errors
+///
+/// See [`FlightChannelBuilder::build()`].
 pub async fn new_tls_flight_channel(url: &str) -> Result<Channel, GenericError> {
     FlightChannelBuilder::new(url).build().await
 }

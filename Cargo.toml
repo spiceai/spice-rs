@@ -2,7 +2,7 @@
 name = "spiceai"
 version = "5.0.0"
 edition = "2024"
-rust-version = "1.96.1"
+rust-version = "1.100.1"
 description = "SDK for Spice.ai, an open-source runtime and platform for building AI-driven software."
 license = "Apache-2.0"
 repository = "https://github.com/spiceai/spice-rs"
@@ -34,7 +34,6 @@ webpki-roots = "1.0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.116"
 chrono = { version = "0.4.41", features = ["serde"] }
-dotenv = "0.15.0"
 futures = "0.3.31"
 base64 = "0.22.0"
 tracing = "0.1.41"
@@ -46,6 +45,19 @@ snafu = "0.8.5"
 winver = "1.0.0"
 
 [dev-dependencies]
+dotenv = "0.15.0"
 regex = "1.10.6"
-tokio = { version = "1.37.0", features = ["macros", "net", "time"] }
+# 1.50 adds TcpStream::set_zero_linger, which the connection-reset tests use.
+tokio = { version = "1.50.0", features = ["macros", "net", "time"] }
 wiremock = "0.6.5"
+
+# The lint standard from AGENTS.md. `cargo clippy` and rust-analyzer read it from
+# here; CI runs clippy on every target and fails on any warning. clippy.toml allows
+# `.expect()` in test code.
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+clone_on_ref_ptr = "deny"
+module_name_repetitions = "allow"
+large_futures = "allow"

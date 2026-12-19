@@ -57,7 +57,6 @@ fn exhausted_retry_error(error: GenericError) -> Error {
 
 /// The `SpiceClient` is the main entry point for interacting with Spice.
 /// It provides methods for Flight SQL queries and runtime HTTP APIs.
-#[allow(clippy::module_name_repetitions)]
 #[derive(Clone)]
 pub struct SpiceClient {
     flight: Arc<SqlFlightClient>,
@@ -544,7 +543,7 @@ impl SpiceClient {
 
     /// Lists the *synchronous* queries this client currently has running.
     ///
-    /// Synchronous queries are the ones started by [`sql()`](Self::sql), FlightSQL,
+    /// Synchronous queries are the ones started by [`sql()`](Self::sql), Flight SQL,
     /// `/v1/sql`, NSQL, and search. For async query jobs, use
     /// [`queries()`](Self::queries) instead.
     ///
@@ -667,6 +666,10 @@ impl SpiceClient {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// See [`refresh_dataset_with_options()`](Self::refresh_dataset_with_options).
     pub async fn refresh_dataset(
         &self,
         dataset_name: &str,
@@ -680,6 +683,14 @@ impl SpiceClient {
     /// Addresses the client's HTTP endpoint, which defaults to the runtime that serves
     /// the configured Flight endpoint. [`http_url()`](SpiceClientBuilder::http_url)
     /// overrides it.
+    ///
+    /// # Errors
+    ///
+    /// - [`DatasetError::NotFound`] if the runtime has no dataset by that name
+    /// - [`DatasetError::AccelerationNotEnabled`] if the dataset is not accelerated
+    /// - [`DatasetError::RefreshFailed`] if the runtime rejects the refresh
+    /// - [`DatasetError::HttpError`] if the HTTP endpoint is not configured or unreachable
+    /// - [`DatasetError::ParseError`] if the runtime's response cannot be parsed
     pub async fn refresh_dataset_with_options(
         &self,
         dataset_name: &str,
@@ -907,6 +918,13 @@ impl SpiceClient {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`StatusError::HttpNotConfigured`] if the client has no HTTP endpoint
+    /// - [`StatusError::HttpError`] if the endpoint cannot be reached
+    /// - [`StatusError::RequestFailed`] if the runtime answers with an error status
+    /// - [`StatusError::ParseError`] if the runtime's response cannot be parsed
     pub async fn runtime_status(&self) -> Result<Vec<ConnectionDetails>, StatusError> {
         let http_client = self
             .http_client
@@ -924,6 +942,13 @@ impl SpiceClient {
     /// Addresses the client's HTTP endpoint, which defaults to the runtime that serves
     /// the configured Flight endpoint. [`http_url()`](SpiceClientBuilder::http_url)
     /// overrides it.
+    ///
+    /// # Errors
+    ///
+    /// - [`StatusError::HttpNotConfigured`] if the client has no HTTP endpoint
+    /// - [`StatusError::HttpError`] if the endpoint cannot be reached
+    /// - [`StatusError::RequestFailed`] if the runtime answers with a status other than
+    ///   `200` or `503`
     pub async fn is_ready(&self) -> Result<bool, StatusError> {
         let http_client = self
             .http_client
@@ -1297,7 +1322,7 @@ mod tests {
                     // Let the client send its preface first, so this is a reset rather
                     // than a refused connection.
                     let _ = socket.read(&mut [0u8; 1024]).await;
-                    let _ = socket.set_linger(Some(Duration::ZERO));
+                    let _ = socket.set_zero_linger();
                     drop(socket);
                 });
             }
@@ -1433,7 +1458,7 @@ mod tests {
         }
     }
 
-    fn query_manifest_response(query_id: &str, status: QueryStatus) -> serde_json::Value {
+    fn query_manifest_response(query_id: &str, status: &QueryStatus) -> serde_json::Value {
         json!({
             "query_id": query_id,
             "status": status,
@@ -1793,6 +1818,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "walks one job through submit, status, wait, results and cancel in order"
+    )]
     async fn test_async_query_wrappers_and_job_lifecycle() {
         let server = MockServer::start().await;
         let query_id = "qry_123";
@@ -1839,7 +1868,7 @@ mod tests {
             .and(path(format!("/v1/queries/{query_id}")))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(query_manifest_response(query_id, QueryStatus::Succeeded)),
+                    .set_body_json(query_manifest_response(query_id, &QueryStatus::Succeeded)),
             )
             .mount(&server)
             .await;
@@ -2430,7 +2459,8 @@ mod tests {
         let client = test_client(Some(&server.uri()));
 
         let request = NsqlContextRequest::new();
-        assert!(request.query_pairs().is_empty());
+        let pairs = request.query_pairs();
+        assert!(pairs.is_empty(), "{pairs:?}");
 
         client
             .nsql_context(request)
@@ -2633,13 +2663,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_cancel_active_query_maps_each_error_status() {
-        let server = MockServer::start().await;
-
         // Every id here is a well-formed UUID, so each reaches the runtime and
         // exercises the status mapping rather than the local shape check.
         const FORBIDDEN: &str = "0198f0a1-9c3d-7c4e-8a11-2b3c4d5e6f71";
         const MISSING: &str = "0198f0a1-9c3d-7c4e-8a11-2b3c4d5e6f72";
         const REJECTED: &str = "0198f0a1-9c3d-7c4e-8a11-2b3c4d5e6f73";
+
+        let server = MockServer::start().await;
 
         for (id, status) in [(REJECTED, 400), (FORBIDDEN, 403), (MISSING, 404)] {
             Mock::given(method("POST"))
