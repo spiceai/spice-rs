@@ -866,7 +866,7 @@ mod tests {
         assert!(is_tonic_reset_error(&status));
     }
 
-    /// GOAWAY `too_many_internal_resets` is ResourceExhausted, not a reset
+    /// GOAWAY `too_many_internal_resets` is `ResourceExhausted`, not a reset
     /// code. The message or the source chain has to name it; a quota error
     /// uses the same code and must stay permanent.
     #[test]
@@ -1020,8 +1020,7 @@ mod tests {
         let error = client
             .query("SELECT 1")
             .await
-            .err()
-            .expect("a refused connection fails the handshake");
+            .expect_err("a refused connection fails the handshake");
         let handshake = error
             .downcast_ref::<HandshakeError>()
             .expect("the handshake failure must keep its status typed");

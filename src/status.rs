@@ -1,10 +1,13 @@
 //! Runtime health and per-component status.
 //!
-//! Two levels of detail are available. [`SpiceClient::is_ready`] is a single boolean
-//! for the whole runtime, backed by `GET /v1/ready`. [`SpiceClient::runtime_status`]
-//! reports the state of each connection individually, backed by `GET /v1/status`, and
-//! so can distinguish a runtime that is still initializing from one whose Flight
-//! endpoint is failing.
+//! Two levels of detail are available. [`Client::is_ready`] is a single boolean for the
+//! whole runtime, backed by `GET /v1/ready`. [`Client::runtime_status`] reports the
+//! state of each connection individually, backed by `GET /v1/status`, and so can
+//! distinguish a runtime that is still initializing from one whose Flight endpoint is
+//! failing.
+//!
+//! [`Client::is_ready`]: crate::Client::is_ready
+//! [`Client::runtime_status`]: crate::Client::runtime_status
 
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
@@ -21,8 +24,11 @@ pub enum StatusError {
 
     /// HTTP request failed with an error response.
     ///
-    /// Raised by both [`SpiceClient::runtime_status`] and [`SpiceClient::is_ready`],
-    /// so the message names the endpoint that failed rather than assuming either one.
+    /// Raised by both [`Client::runtime_status`] and [`Client::is_ready`], so the message
+    /// names the endpoint that failed rather than assuming either one.
+    ///
+    /// [`Client::runtime_status`]: crate::Client::runtime_status
+    /// [`Client::is_ready`]: crate::Client::is_ready
     #[snafu(display("Failed to query {url} (HTTP {status_code}): {response_body}"))]
     RequestFailed {
         /// Endpoint that returned the error response.
@@ -35,7 +41,10 @@ pub enum StatusError {
 
     /// HTTP transport error.
     ///
-    /// Raised by both [`SpiceClient::runtime_status`] and [`SpiceClient::is_ready`].
+    /// Raised by both [`Client::runtime_status`] and [`Client::is_ready`].
+    ///
+    /// [`Client::runtime_status`]: crate::Client::runtime_status
+    /// [`Client::is_ready`]: crate::Client::is_ready
     #[snafu(display("Failed to query {url}: {message}"))]
     HttpError {
         /// Endpoint that could not be reached.

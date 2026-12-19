@@ -1,10 +1,10 @@
 //! Concurrent `sql_with_bindings` against one shared client.
 //!
 //! Arrow Flight SQL's `prepare()` / `PreparedStatement::execute()` drop the
-//! DoAction(CreatePreparedStatement) and DoPut(bind) response streams before
-//! gRPC trailers arrive. That makes h2 RST_STREAM CANCEL, then count late
+//! `DoAction(CreatePreparedStatement)` and `DoPut(bind)` response streams before
+//! gRPC trailers arrive. That makes h2 `RST_STREAM` `CANCEL`, then count late
 //! trailers as a local reset. After 1024 local resets on one connection, h2
-//! sends GOAWAY ENHANCE_YOUR_CALM (`too_many_internal_resets`) and every
+//! sends GOAWAY `ENHANCE_YOUR_CALM` (`too_many_internal_resets`) and every
 //! in-flight call on that connection fails.
 //!
 //! This file hosts an in-process Flight SQL server and issues enough concurrent
@@ -54,12 +54,11 @@ where
     T: Send + 'static,
 {
     Box::pin(stream::unfold(Some(item), |state| async move {
-        match state {
-            Some(item) => Some((Ok(item), None)),
-            None => {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                None
-            }
+        if let Some(item) = state {
+            Some((Ok(item), None))
+        } else {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            None
         }
     }))
 }
@@ -260,7 +259,11 @@ async fn concurrent_sql_with_bindings_does_not_goaway() {
         tokio::spawn(async move {
             let _permit = limiter.acquire().await.expect("permit");
             let mut stream = client
-                .sql_with_bindings("SELECT $1", QueryParameters::new().push(i as i32))
+                .sql_with_bindings(
+                    "SELECT $1",
+                    QueryParameters::new()
+                        .push(i32::try_from(i).expect("lookup index fits in i32")),
+                )
                 .await?;
             let mut rows = 0;
             while let Some(batch) = stream.next().await {

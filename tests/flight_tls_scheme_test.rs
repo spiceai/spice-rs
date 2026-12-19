@@ -57,7 +57,7 @@ async fn start_query(builder: spiceai::ClientBuilder, url: &str) -> JoinHandle<O
     tokio::spawn(async move { client.sql("SELECT 1").await.err().map(|e| e.to_string()) })
 }
 
-/// Reads what the client writes until it goes quiet: its opening flight (a ClientHello,
+/// Reads what the client writes until it goes quiet: its opening flight (a `ClientHello`,
 /// or the HTTP/2 preface, SETTINGS and the Handshake HEADERS), after which it waits for
 /// the server.
 async fn read_until_quiet(socket: &mut (impl AsyncRead + Unpin), url: &str) -> Vec<u8> {
@@ -217,7 +217,7 @@ fn mtls_server_config() -> Arc<rustls::ServerConfig> {
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        provider.clone(),
+        Arc::clone(&provider),
     )
     .build()
     .expect("client verifier");
