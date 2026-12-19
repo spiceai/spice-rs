@@ -1,0 +1,2 @@
+# Tests may use `.expect("why")` (AGENTS.md); `.unwrap()` stays denied everywhere.
+allow-expect-in-tests = true

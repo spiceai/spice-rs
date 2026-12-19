@@ -48,6 +48,15 @@ impl QueryParameters {
         self.values.is_empty()
     }
 
+    /// Builds the single-row Arrow batch the Flight SQL path binds, with one column per
+    /// parameter named `$1`, `$2`, and so on. Returns `Ok(None)` when there are no
+    /// parameters.
+    ///
+    /// # Errors
+    ///
+    /// - [`QueryParameterError::InvalidArrayLength`] if a [`QueryParameter::Array`] does
+    ///   not hold exactly one value
+    /// - [`QueryParameterError::BatchCreation`] if Arrow rejects the batch
     pub fn into_record_batch(self) -> Result<Option<RecordBatch>, QueryParameterError> {
         if self.values.is_empty() {
             return Ok(None);
@@ -207,6 +216,13 @@ impl QueryParameter {
             })
     }
 
+    /// Wraps a one-element Arrow array as a parameter, for types the scalar variants do
+    /// not cover.
+    ///
+    /// # Errors
+    ///
+    /// [`QueryParameterError::InvalidArrayLength`] if the array does not hold exactly one
+    /// value.
     pub fn array<A>(array: A) -> Result<Self, QueryParameterError>
     where
         A: Array + 'static,
@@ -214,6 +230,12 @@ impl QueryParameter {
         Self::array_ref(Arc::new(array) as ArrayRef)
     }
 
+    /// Like [`array()`](Self::array), for an array that is already an [`ArrayRef`].
+    ///
+    /// # Errors
+    ///
+    /// [`QueryParameterError::InvalidArrayLength`] if the array does not hold exactly one
+    /// value.
     pub fn array_ref(array: ArrayRef) -> Result<Self, QueryParameterError> {
         ensure!(
             array.len() == 1,
@@ -878,6 +900,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per supported scalar type")]
     fn test_query_parameters_cover_supported_scalar_types() {
         let batch = batch_from(
             QueryParameters::new()
@@ -1061,6 +1084,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one case per array-backed Arrow type"
+    )]
     fn test_query_parameter_array_backed_values_preserve_arrow_types() {
         let decimal = Decimal128Array::from(vec![Some(12_345_i128)])
             .with_precision_and_scale(5, 2)
@@ -1218,6 +1245,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one case per binding conversion")]
     fn test_query_parameters_option_and_borrowed_bindings() {
         let borrowed_bytes: &[u8] = b"borrowed-bytes";
 
@@ -1531,7 +1559,7 @@ mod tests {
     fn system_time_binds_on_either_side_of_the_epoch() {
         // A multiple of 100 ns, the resolution of a Windows `SystemTime`.
         let after = UNIX_EPOCH + Duration::from_nanos(1_706_677_200_000_000_100);
-        let before = UNIX_EPOCH - Duration::from_secs(86_400);
+        let before = UNIX_EPOCH - Duration::from_hours(24);
 
         let after = single_column(QueryParameter::try_from(after).expect("in range"));
         let before = single_column(QueryParameter::try_from(before).expect("in range"));
@@ -1686,9 +1714,7 @@ mod tests {
                 .value(0)
         };
         assert_eq!(
-            nanos(
-                QueryParameter::try_from(Duration::from_secs(30 * 60)).expect("valid test value")
-            ),
+            nanos(QueryParameter::try_from(Duration::from_mins(30)).expect("valid test value")),
             1_800_000_000_000
         );
         assert_eq!(
@@ -1696,7 +1722,7 @@ mod tests {
             -1_800_000_000_000
         );
 
-        let err = QueryParameter::try_from(Duration::from_secs(300 * 365 * 86_400))
+        let err = QueryParameter::try_from(Duration::from_hours(300 * 365 * 24))
             .expect_err("300 years overflows nanoseconds");
         assert!(err.to_string().contains("duration"), "{err}");
         assert!(QueryParameter::try_from(TimeDelta::days(300 * 365)).is_err());
@@ -1711,7 +1737,7 @@ mod tests {
         let params = QueryParameters::new()
             .push(1_i32)
             .push(QueryParameter::try_from(since).expect("in range"))
-            .push(QueryParameter::try_from(Duration::from_secs(1800)).expect("in range"));
+            .push(QueryParameter::try_from(Duration::from_mins(30)).expect("in range"));
         let batch = batch_from(params);
         let schema = batch.schema();
         let fields: Vec<_> = schema

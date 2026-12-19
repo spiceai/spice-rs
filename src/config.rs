@@ -130,7 +130,7 @@ mod test {
         let result = get_os_release();
         assert!(result.is_ok());
         let release = result.expect("should get os release");
-        assert!(!release.is_empty());
+        assert!(!release.is_empty(), "{release:?}");
     }
 
     // Edge case tests
@@ -170,7 +170,7 @@ mod test {
     #[test]
     fn test_user_agent_not_empty() {
         let user_agent = get_user_agent();
-        assert!(!user_agent.is_empty());
+        assert!(!user_agent.is_empty(), "{user_agent:?}");
         assert!(user_agent.len() > 10); // Should have substantial content
     }
 }

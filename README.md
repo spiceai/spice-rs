@@ -10,7 +10,7 @@ Add the SDK:
 cargo add spiceai
 ```
 
-The SDK requires Rust 1.96.1 or later.
+The SDK requires Rust 1.100.1 or later.
 
 ## Usage
 
@@ -211,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 ### List and cancel running queries
 
-`active_queries()` reports the synchronous queries currently running in the caller's scope — the ones started by `sql()`, FlightSQL, `/v1/sql`, NSQL, and search — and `cancel_active_query()` stops one by id.
+`active_queries()` reports the synchronous queries currently running in the caller's scope — the ones started by `sql()`, Flight SQL, `/v1/sql`, NSQL, and search — and `cancel_active_query()` stops one by id.
 
 The runtime does not hand a query's id back to the client that submitted it, so the two are used together: list to find the query, then cancel it.
 

@@ -434,7 +434,10 @@ impl Stream for QueryResultStream {
                     let client = Arc::clone(&self.client);
                     let query_id = self.query_id.clone();
                     let schema = Arc::clone(&self.schema);
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "a chunk index is far below usize::MAX on every supported target"
+                    )]
                     let fut = Box::pin(async move {
                         client
                             .get_results_arrow(&query_id, chunk_to_fetch as usize, &schema)
@@ -562,9 +565,11 @@ impl QueryHttpClient {
             message: e.to_string(),
         })?;
         {
-            let mut path = url.path_segments_mut().map_err(|_| QueryError::HttpError {
-                message: format!("Base URL {} cannot carry a path", self.base_url),
-            })?;
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|()| QueryError::HttpError {
+                    message: format!("Base URL {} cannot carry a path", self.base_url),
+                })?;
             for segment in segments {
                 if segment == "." || segment == ".." {
                     return Err(QueryError::HttpError {
@@ -675,7 +680,10 @@ impl QueryHttpClient {
         }
     }
 
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "JSON chunk fetch; result streams use get_results_arrow"
+    )]
     pub async fn get_results(
         &self,
         query_id: &str,
@@ -856,7 +864,7 @@ impl QueryHttpClient {
         {
             let mut path_segments =
                 url.path_segments_mut()
-                    .map_err(|_| ActiveQueryError::HttpError {
+                    .map_err(|()| ActiveQueryError::HttpError {
                         message: "Base URL cannot be used to cancel a query".to_string(),
                     })?;
             path_segments.push("v1");
@@ -909,7 +917,7 @@ impl QueryHttpClient {
         {
             let mut path_segments =
                 url.path_segments_mut()
-                    .map_err(|_| DatasetError::HttpError {
+                    .map_err(|()| DatasetError::HttpError {
                         dataset_name: dataset_name.to_string(),
                         message: "Base URL cannot be used for dataset refresh".to_string(),
                     })?;
@@ -1352,14 +1360,10 @@ struct SubmitRequest {
 #[derive(Debug, Deserialize)]
 pub struct SubmitResponse {
     pub query_id: String,
-    #[allow(dead_code)]
     pub status: QueryStatus,
-    #[allow(dead_code)]
     #[serde(default)]
     pub error: Option<ErrorResponse>,
-    #[allow(dead_code)]
     pub status_url: String,
-    #[allow(dead_code)]
     pub results_url: String,
 }
 
@@ -1437,7 +1441,6 @@ pub struct ManifestSchemaColumn {
 
 /// Maps to `ChunkResponse` from the API.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct ResultChunkResponse {
     pub chunk_index: usize,
     pub row_offset: usize,
@@ -2589,14 +2592,13 @@ mod tests {
             let mut buf = [0u8; 4096];
             loop {
                 match stream.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) | Err(_) => break,
                     Ok(n) => {
                         request.extend_from_slice(&buf[..n]);
                         if request.windows(4).any(|w| w == b"\r\n\r\n") {
                             break;
                         }
                     }
-                    Err(_) => break,
                 }
             }
             // 64 declared, 5 sent.

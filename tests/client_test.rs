@@ -139,7 +139,7 @@ mod tests {
                     }
                 }
                 let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
-                let formatted = format!("{}", pretty_format_batches(&[batch_concat.clone()]).expect("Failed to format batches"));
+                let formatted = format!("{}", pretty_format_batches(std::slice::from_ref(&batch_concat)).expect("Failed to format batches"));
                 assert_eq!(batch_concat.num_columns(), 3);
                 assert_eq!(batch_concat.num_rows(), 5);
                 assert_eq!(formatted, get_expected_result());
@@ -147,7 +147,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     // skip on Windows as we do not provide a spice runtime for Windows
@@ -180,7 +180,7 @@ mod tests {
                     }
                 }
                 let batch_concat = concat_batches(&batches[0].schema(), &batches).expect("Failed to concat batches");
-                let formatted = format!("{}", pretty_format_batches(&[batch_concat.clone()]).expect("Failed to format batches"));
+                let formatted = format!("{}", pretty_format_batches(std::slice::from_ref(&batch_concat)).expect("Failed to format batches"));
                 assert_eq!(batch_concat.num_columns(), 3);
                 assert_eq!(batch_concat.num_rows(), 5);
                 assert_eq!(formatted, get_expected_result());
@@ -188,7 +188,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     // skip on Windows as we do not provide a spice runtime for Windows
@@ -222,7 +222,7 @@ mod tests {
                     .expect("Failed to concat batches");
                 let formatted = format!(
                     "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
+                    pretty_format_batches(std::slice::from_ref(&batch_concat))
                         .expect("Failed to format batches")
                 );
                 assert_eq!(batch_concat.num_columns(), 3);
@@ -232,7 +232,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     /// Runs a `COUNT(*)` query, with `params` bound when given, and returns
@@ -267,7 +267,7 @@ mod tests {
     async fn test_local_temporal_bindings_match_literals() {
         use spiceai::QueryParameter;
         use spiceai::chrono::{NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
-        use std::time::{Duration, UNIX_EPOCH};
+        use std::time::{Duration, SystemTime};
 
         let _ = rustls::crypto::CryptoProvider::install_default(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -282,7 +282,7 @@ mod tests {
             .with_ymd_and_hms(2024, 1, 15, 0, 0, 0)
             .single()
             .expect("an unambiguous instant");
-        let system_midnight = UNIX_EPOCH + Duration::from_secs(1_705_276_800);
+        let system_midnight = SystemTime::from(utc_midnight);
 
         let since = "SELECT COUNT(*) FROM taxi_trips WHERE tpep_pickup_datetime >= ";
         let trip_longer_than =
@@ -323,7 +323,7 @@ mod tests {
                 "std::time::Duration",
                 trip_longer_than,
                 "INTERVAL '30 minutes'",
-                QueryParameter::try_from(Duration::from_secs(30 * 60)).expect("in range"),
+                QueryParameter::try_from(Duration::from_mins(30)).expect("in range"),
             ),
             (
                 "TimeDelta",
@@ -395,7 +395,7 @@ mod tests {
                     .expect("Failed to concat batches");
                 let formatted = format!(
                     "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
+                    pretty_format_batches(std::slice::from_ref(&batch_concat))
                         .expect("Failed to format batches")
                 );
                 assert_eq!(batch_concat.num_columns(), 3);
@@ -405,7 +405,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     // skip on Windows as we do not provide a spice runtime for Windows
@@ -439,7 +439,7 @@ mod tests {
                     .expect("Failed to concat batches");
                 let formatted = format!(
                     "{}",
-                    pretty_format_batches(&[batch_concat.clone()])
+                    pretty_format_batches(std::slice::from_ref(&batch_concat))
                         .expect("Failed to format batches")
                 );
                 assert_eq!(batch_concat.num_columns(), 3);
@@ -449,7 +449,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     // skip on Windows as we do not provide a spice runtime for Windows
@@ -502,7 +502,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     // skip on Windows as we do not provide a spice runtime for Windows
@@ -553,7 +553,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     #[tokio::test]
@@ -574,7 +574,7 @@ mod tests {
                         Err(e) => {
                             panic!("Error: {e}")
                         }
-                    };
+                    }
                 }
                 let batch_concat = concat_batches(&batches[0].schema(), &batches)
                     .expect("Failed to concat batches");
@@ -584,7 +584,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     #[tokio::test]
@@ -607,7 +607,7 @@ mod tests {
                         Err(e) => {
                             panic!("Error: {e}")
                         }
-                    };
+                    }
                 }
                 assert_eq!(total_rows, 10000);
                 assert_ne!(num_batches, 1);
@@ -615,7 +615,7 @@ mod tests {
             Err(e) => {
                 panic!("Error: {e}");
             }
-        };
+        }
     }
 
     /// Test querying integer and string types from the nation table
@@ -641,7 +641,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying decimal types from the orders table
@@ -667,7 +667,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying date types from the orders table
@@ -693,7 +693,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying multiple decimal columns from the lineitem table
@@ -719,7 +719,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 20);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying multiple date columns from the lineitem table
@@ -747,7 +747,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 15);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test aggregation query with GROUP BY
@@ -773,7 +773,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with SUM aggregation on decimal columns
@@ -799,7 +799,7 @@ mod tests {
                 assert!(batch_concat.num_rows() >= 1);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with JOIN between tables
@@ -824,7 +824,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the region table (small reference table)
@@ -850,7 +850,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 5);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the supplier table with decimal (acctbal) type
@@ -876,7 +876,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the part table with various types
@@ -902,7 +902,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test querying the partsupp table
@@ -930,7 +930,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with calculated/derived columns
@@ -955,7 +955,7 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 
     /// Test query with WHERE clause filtering
@@ -981,6 +981,6 @@ mod tests {
                 assert_eq!(batch_concat.num_rows(), 10);
             }
             Err(e) => panic!("Error: {e}"),
-        };
+        }
     }
 }

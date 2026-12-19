@@ -129,13 +129,19 @@ impl Default for FibonacciBackoffBuilder {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "backoff delays need no more than f64 precision"
+)]
 fn duration_to_nanos(d: Duration) -> f64 {
     d.as_secs() as f64 * 1_000_000_000.0 + f64::from(d.subsec_nanos())
 }
 
-#[allow(clippy::cast_possible_truncation)]
-#[allow(clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "callers pass a non-negative backoff delay; `as` saturates anything outside u64"
+)]
 fn nanos_to_duration(nanos: f64) -> Duration {
     let secs = nanos / 1_000_000_000.0;
     let nanos = nanos as u64 % 1_000_000_000;
@@ -386,8 +392,8 @@ mod tests {
 
     #[test]
     fn test_duration_to_nanos_large_value() {
-        // Test with a very large duration (1 year in seconds)
-        let dur = Duration::from_secs(365 * 24 * 60 * 60);
+        // Test with a very large duration (1 year)
+        let dur = Duration::from_hours(365 * 24);
         let nanos = duration_to_nanos(dur);
         let expected = 365.0 * 24.0 * 60.0 * 60.0 * 1_000_000_000.0;
         assert!((nanos - expected).abs() < 1_000_000.0); // Allow small floating point error

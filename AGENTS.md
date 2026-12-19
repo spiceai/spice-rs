@@ -14,7 +14,7 @@ This is the official Rust SDK for Spice.ai, providing a client library for conne
 cargo build              # Dev build
 cargo build --release    # Release build
 cargo test               # Run all tests
-cargo clippy --all-features  # Lint check
+cargo clippy --all-features --all-targets  # Lint check (lint levels come from Cargo.toml)
 cargo fmt                # Format code
 cargo fmt --check        # Check formatting
 ```
@@ -88,6 +88,10 @@ Errors: `clippy::pedantic`, `clippy::unwrap_used`, `clippy::expect_used`, `clipp
 
 Allowed: `clippy::module_name_repetitions`, `clippy::large_futures`
 
+The levels live in the `[lints.clippy]` table in `Cargo.toml`, so `cargo clippy` and rust-analyzer apply them with no extra flags. `clippy.toml` allows `.expect()` in tests (`#[test]` functions, `#[cfg(test)]` modules and `tests/`); `.unwrap()` is denied everywhere. CI runs `cargo clippy --locked --all-features --all-targets` with `CARGO_BUILD_WARNINGS=deny` on the pinned toolchain, so any other warning fails the build too.
+
+When a lint is wrong for one item, put `#[expect(clippy::lint_name, reason = "...")]` on that item. Do not use `#[allow]`: `#[expect]` warns once the exception is no longer needed.
+
 ## Performance & Memory (CRITICAL)
 
 ### Zero-Copy Operations
@@ -160,8 +164,7 @@ tests/
 
 ```json
 "[rust]": { "editor.defaultFormatter": "rust-lang.rust-analyzer", "editor.formatOnSave": true },
-"rust-analyzer.check.command": "clippy",
-"rust-analyzer.check.extraArgs": ["--", "-Dwarnings", "-Dclippy::expect_used", "-Dclippy::pedantic", "-Dclippy::unwrap_used", "-Dclippy::clone_on_ref_ptr", "-Aclippy::module_name_repetitions"]
+"rust-analyzer.check.command": "clippy"
 ```
 
 ### PR Process
@@ -187,7 +190,7 @@ ConnectionFailed { endpoint: String, source: tonic::transport::Error },
 ## Gotchas
 
 1. Don't use `stream!` macro - breaks rust-analyzer
-2. Workspace uses Rust edition 2024; the minimum supported Rust version is 1.96.1 (`rust-version` in `Cargo.toml`, pinned in `rust-toolchain.toml`)
+2. Workspace uses Rust edition 2024; the minimum supported Rust version is 1.100.1 (`rust-version` in `Cargo.toml`, pinned in `rust-toolchain.toml`)
 3. Integration tests need `SCP_SPICEAI_TPCH_API_KEY` environment variable
 4. Local tests require a running Spice runtime at `localhost:50051`
 5. Use `rustls` with `aws-lc-rs` crypto provider (not ring by default)
