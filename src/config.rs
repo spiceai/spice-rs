@@ -14,24 +14,24 @@ pub const SPICE_LOCAL_HTTP_ADDR: &str = "http://localhost:8090";
 
 pub type GenericError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The OS release for the user agent (`uname -r`), or `unknown` when it cannot be read.
 #[cfg(target_family = "unix")]
-fn get_os_release() -> Result<String, GenericError> {
-    // call uname -r to get release text
-    use std::process::Command;
-    let output = Command::new("uname").arg("-r").output()?;
-    let release = String::from_utf8(output.stdout)?;
-
-    Ok(release)
+fn get_os_release() -> String {
+    std::process::Command::new("uname")
+        .arg("-r")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|release| release.trim().to_string())
+        .filter(|release| !release.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// The OS release for the user agent, or `unknown` when it cannot be detected.
 #[cfg(target_family = "windows")]
-fn get_os_release() -> Result<String, GenericError> {
-    use winver::WindowsVersion;
-    if let Some(version) = WindowsVersion::detect() {
-        Ok(version.to_string())
-    } else {
-        Ok("unknown".to_string())
-    }
+fn get_os_release() -> String {
+    winver::WindowsVersion::detect()
+        .map_or_else(|| "unknown".to_string(), |version| version.to_string())
 }
 
 pub(crate) fn get_user_agent() -> String {
@@ -58,10 +58,7 @@ pub(crate) fn get_user_agent() -> String {
         _ => os_arch.to_string(),
     };
 
-    let os_release = get_os_release()
-        .unwrap_or_else(|_| "unknown".to_string())
-        .trim()
-        .to_string();
+    let os_release = get_os_release();
 
     format!(
         "spice-rs/{} ({os_type}/{os_release} {os_arch})",
@@ -127,10 +124,9 @@ mod test {
 
     #[test]
     fn test_get_os_release_returns_string() {
-        let result = get_os_release();
-        assert!(result.is_ok());
-        let release = result.expect("should get os release");
+        let release = get_os_release();
         assert!(!release.is_empty(), "{release:?}");
+        assert_ne!(release, "unknown");
     }
 
     // Edge case tests
