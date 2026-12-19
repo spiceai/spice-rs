@@ -1104,9 +1104,9 @@ impl SpiceClientBuilder {
     /// Configures the `SpiceClient` to use the given Spice Flight endpoint.
     ///
     /// The scheme decides the transport, case-insensitively: `https://`, `grpc+tls://` or
-    /// `grpcs://` connect over TLS, `http://` or `grpc://` without encryption, and
-    /// `unix:///path/to/socket` to a local Unix domain socket. `build()` rejects any other
-    /// scheme, or a URL without one, before anything is dialed.
+    /// `grpcs://` connect over TLS, `http://`, `grpc://` or `grpc+tcp://` without
+    /// encryption, and `unix:///path/to/socket` to a local Unix domain socket. `build()`
+    /// rejects any other scheme, or a URL without one, before anything is dialed.
     #[must_use]
     pub fn flight_url(mut self, flight_url: &str) -> Self {
         self.flight_url = Some(flight_url.to_string());
@@ -2944,6 +2944,7 @@ mod tests {
             ("HTTPS://Flight.SpiceAI.io/", Some(SPICE_CLOUD_HTTP_ADDR)),
             ("http://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
             ("grpc://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
+            ("grpc+tcp://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
             ("HTTP://localhost:50051", Some(SPICE_LOCAL_HTTP_ADDR)),
             ("grpc+tls://runtime.example:443", None),
             ("http://localhost:50052", None),

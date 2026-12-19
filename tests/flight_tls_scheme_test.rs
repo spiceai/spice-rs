@@ -123,7 +123,7 @@ async fn tls_schemes_open_with_a_tls_client_hello() {
 
 #[tokio::test]
 async fn explicit_cleartext_schemes_still_speak_cleartext_http2() {
-    for scheme in ["http", "grpc", "HTTP", "GRPC"] {
+    for scheme in ["http", "grpc", "grpc+tcp", "HTTP", "GRPC", "GRPC+TCP"] {
         let bytes = first_bytes_written(scheme).await;
         assert!(
             bytes.starts_with(H2_PREFACE),
@@ -173,7 +173,7 @@ async fn unknown_and_missing_schemes_fail_at_build_without_dialing() {
         (format!("127.0.0.1:{port}"), "has no scheme"),
         (format!("localhost:{port}"), "has no scheme"),
         (
-            format!("grpc+tcp://127.0.0.1:{port}"),
+            format!("tcp://127.0.0.1:{port}"),
             "has an unsupported scheme",
         ),
         (

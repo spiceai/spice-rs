@@ -118,7 +118,7 @@ impl FlightChannelBuilder {
     ///
     /// - `https://`, `grpc+tls://` and `grpcs://` connect over TLS, honoring the CA
     ///   certificate and the mTLS client certificate configured on this builder.
-    /// - `http://` and `grpc://` connect without encryption.
+    /// - `http://`, `grpc://` and `grpc+tcp://` connect without encryption.
     /// - `unix:///path/to/socket` (or `unix:/path/to/socket`) connects to a local Unix
     ///   domain socket, without TLS.
     ///
@@ -182,9 +182,9 @@ impl FlightChannelBuilder {
 }
 
 /// The Flight URL forms an error message suggests.
-const FLIGHT_URL_SCHEMES: &str = "use https://, grpc+tls:// or grpcs:// for TLS, http:// or \
-                                  grpc:// for an unencrypted connection, or unix:// for a local \
-                                  Unix domain socket";
+const FLIGHT_URL_SCHEMES: &str = "use https://, grpc+tls:// or grpcs:// for TLS, http://, \
+                                  grpc:// or grpc+tcp:// for an unencrypted connection, or \
+                                  unix:// for a local Unix domain socket";
 
 /// Resolves a Flight URL to the endpoint tonic dials.
 ///
@@ -221,7 +221,7 @@ pub(crate) fn flight_endpoint(url: &str) -> Result<Endpoint, GenericError> {
         .map_err(|e| rejected(&format!("is not a valid URL ({e})")))?;
     let scheme = match uri.scheme_str().map(str::to_ascii_lowercase).as_deref() {
         Some("https" | "grpc+tls" | "grpcs") => Scheme::HTTPS,
-        Some("http" | "grpc") => Scheme::HTTP,
+        Some("http" | "grpc" | "grpc+tcp") => Scheme::HTTP,
         Some(_) => return Err(rejected("has an unsupported scheme")),
         None => return Err(rejected("has no scheme")),
     };
@@ -426,6 +426,8 @@ mod tests {
             ("grpc://localhost:50051", "http://localhost:50051"),
             ("HTTP://localhost:50051", "http://localhost:50051"),
             ("GRPC://127.0.0.1:50051", "http://127.0.0.1:50051"),
+            ("grpc+tcp://localhost:50051", "http://localhost:50051"),
+            ("GRPC+TCP://127.0.0.1:50051", "http://127.0.0.1:50051"),
             ("http://[::1]:50051", "http://[::1]:50051"),
         ] {
             let endpoint = flight_endpoint(url).expect(url);
@@ -457,7 +459,7 @@ mod tests {
         for (url, problem) in [
             ("example.com:443", "has no scheme"),
             ("localhost:50051", "has no scheme"),
-            ("grpc+tcp://localhost:50051", "has an unsupported scheme"),
+            ("tcp://localhost:50051", "has an unsupported scheme"),
             ("ftp://example.com", "has an unsupported scheme"),
             ("tls://example.com:443", "has an unsupported scheme"),
         ] {
@@ -489,7 +491,7 @@ mod tests {
             "alice:s3cret@example.com:443",
             "ftp:///alice:s3cret@example.com",
             "ftp://alice:s3cret@example.com/s3cret?token=s3cret#s3cret",
-            "grpc+tcp://alice:s3cret@example.com:50051/s3cret?token=s3cret",
+            "tcp+tls://alice:s3cret@example.com:50051/s3cret?token=s3cret",
         ] {
             let err = flight_endpoint(url).expect_err(url).to_string();
             assert!(
@@ -533,8 +535,10 @@ mod tests {
             ("http://localhost:50051", true),
             ("grpc://localhost:50051", true),
             ("GRPC://localhost:50051", true),
+            ("grpc+tcp://localhost:50051", true),
+            ("GRPC+TCP://localhost:50051", true),
             ("unix:///tmp/flight.sock", true),
-            ("grpc+tcp://localhost:50051", false),
+            ("tcp://localhost:50051", false),
             ("ftp://example.com", false),
             ("localhost:50051", false),
         ] {
