@@ -1630,7 +1630,11 @@ impl QueryJob {
     ///
     /// # Errors
     ///
-    /// Returns an error if the query is not complete, not found, or results have expired.
+    /// Returns [`QueryError::NotReady`] while the query is pending or running, so a
+    /// caller can retry. A query that will never have results returns the error
+    /// [`QueryJob::wait`] returns for it: [`QueryError::ExecutionFailed`] with the
+    /// runtime's message, [`QueryError::Cancelled`], or [`QueryError::Expired`].
+    /// Also returns an error if the query is not found.
     pub async fn results(&self) -> Result<Vec<RecordBatch>, QueryError> {
         use futures::TryStreamExt;
         let stream = self.results_stream().await?;
@@ -1671,14 +1675,37 @@ impl QueryJob {
     ///
     /// # Errors
     ///
-    /// Returns an error if the query is not complete, not found, or results have expired.
+    /// Returns [`QueryError::NotReady`] while the query is pending or running, so a
+    /// caller can retry. A query that will never have results returns the error
+    /// [`QueryJob::wait`] returns for it: [`QueryError::ExecutionFailed`] with the
+    /// runtime's message, [`QueryError::Cancelled`], or [`QueryError::Expired`].
+    /// Also returns an error if the query is not found.
     pub async fn results_stream(&self) -> Result<QueryResultStream, QueryError> {
         let response = self.client.get_query(&self.query_id).await?;
 
-        if !response.status.is_success() {
-            return Err(QueryError::NotReady {
-                query_id: self.query_id.clone(),
-            });
+        match response.status {
+            QueryStatus::Succeeded => {}
+            QueryStatus::Failed => {
+                let message = response
+                    .error
+                    .map_or_else(|| "Unknown error".to_string(), |e| e.message);
+                return Err(QueryError::ExecutionFailed { message });
+            }
+            QueryStatus::Cancelled => {
+                return Err(QueryError::Cancelled {
+                    query_id: self.query_id.clone(),
+                });
+            }
+            QueryStatus::Closed => {
+                return Err(QueryError::Expired {
+                    query_id: self.query_id.clone(),
+                });
+            }
+            QueryStatus::Pending | QueryStatus::Running => {
+                return Err(QueryError::NotReady {
+                    query_id: self.query_id.clone(),
+                });
+            }
         }
 
         let (total_rows, total_chunks, manifest_schema) = match &response.manifest {
@@ -2554,6 +2581,80 @@ mod tests {
             let json = serde_json::to_string(&status).expect("should serialize");
             let back: QueryStatus = serde_json::from_str(&json).expect("should deserialize");
             assert_eq!(back, status, "roundtrip failed for {status}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // results – a query that will never have results says why
+    // -----------------------------------------------------------------------
+
+    async fn results_error_for(body: serde_json::Value) -> QueryError {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/queries/query-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let job = QueryJob::new("query-1".to_string(), test_http_client(&server.uri()));
+        let stream_err = job
+            .results_stream()
+            .await
+            .err()
+            .expect("results_stream should fail");
+        let err = job.results().await.expect_err("results should fail");
+        assert_eq!(err.to_string(), stream_err.to_string());
+        err
+    }
+
+    #[tokio::test]
+    async fn test_results_of_a_failed_query_report_the_failure() {
+        let err = results_error_for(serde_json::json!({
+            "query_id": "query-1",
+            "status": "FAILED",
+            "error": {"error_code": "EXECUTION_ERROR", "message": "table 'nope' not found"},
+        }))
+        .await;
+
+        match err {
+            QueryError::ExecutionFailed { message } => {
+                assert_eq!(message, "table 'nope' not found");
+            }
+            other => panic!("expected ExecutionFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_results_of_a_cancelled_or_closed_query_are_not_pending() {
+        let err =
+            results_error_for(serde_json::json!({"query_id": "query-1", "status": "CANCELLED"}))
+                .await;
+        assert!(
+            matches!(&err, QueryError::Cancelled { query_id } if query_id == "query-1"),
+            "expected Cancelled, got {err:?}"
+        );
+
+        let err =
+            results_error_for(serde_json::json!({"query_id": "query-1", "status": "CLOSED"})).await;
+        assert!(
+            matches!(&err, QueryError::Expired { query_id } if query_id == "query-1"),
+            "expected Expired, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_results_of_an_unfinished_query_are_not_ready() {
+        for status in ["PENDING", "RUNNING"] {
+            let err =
+                results_error_for(serde_json::json!({"query_id": "query-1", "status": status}))
+                    .await;
+            assert!(
+                matches!(&err, QueryError::NotReady { query_id } if query_id == "query-1"),
+                "expected NotReady for {status}, got {err:?}"
+            );
         }
     }
 
