@@ -1095,6 +1095,8 @@ impl SpiceClientBuilder {
     }
 
     /// Configures the `SpiceClient` to use the given custom user agent.
+    ///
+    /// It is sent ahead of the SDK's own user agent on Flight and HTTP requests.
     #[must_use]
     pub fn user_agent(mut self, user_agent: &str) -> Self {
         self.user_agent = Some(user_agent.to_string());
@@ -1243,7 +1245,8 @@ impl SpiceClientBuilder {
             validate_http_url(&http_url)?;
             // Built from the shared helper so the API key cannot follow a redirect off the
             // origin it was configured for (#12502).
-            let mut builder = crate::redirect::credentialed_client_builder();
+            let mut builder = crate::redirect::credentialed_client_builder()
+                .user_agent(crate::config::http_user_agent(self.user_agent.as_deref()));
             if let (Some(cert_path), Some(key_path)) =
                 (&self.tls_client_certificate_file, &self.tls_client_key_file)
             {
