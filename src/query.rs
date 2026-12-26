@@ -1568,24 +1568,6 @@ impl QueryJob {
     ///
     /// Returns an error if the query fails or is cancelled.
     pub async fn wait(&self) -> Result<QueryResult, QueryError> {
-        self.wait_with_options(None).await
-    }
-
-    /// Waits for the query to complete with a timeout.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the query fails, is cancelled, or the timeout is reached.
-    pub async fn wait_timeout(&self, timeout: Duration) -> Result<QueryResult, QueryError> {
-        self.wait_with_options(Some(timeout)).await
-    }
-
-    async fn wait_with_options(
-        &self,
-        timeout: Option<Duration>,
-    ) -> Result<QueryResult, QueryError> {
-        let start = std::time::Instant::now();
-
         loop {
             let info = self.info().await?;
 
@@ -1612,15 +1594,26 @@ impl QueryJob {
                     });
                 }
                 QueryStatus::Pending | QueryStatus::Running => {
-                    // Check timeout
-                    if timeout.is_some_and(|t| start.elapsed() >= t) {
-                        return Err(QueryError::Timeout {
-                            query_id: self.query_id.clone(),
-                        });
-                    }
                     tokio::time::sleep(self.poll_interval).await;
                 }
             }
+        }
+    }
+
+    /// Waits for the query to complete, for at most `timeout`.
+    ///
+    /// The timeout covers the whole wait, including a status request that is
+    /// still pending and the pause between polls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails, is cancelled, or the timeout is reached.
+    pub async fn wait_timeout(&self, timeout: Duration) -> Result<QueryResult, QueryError> {
+        match tokio::time::timeout(timeout, self.wait()).await {
+            Ok(result) => result,
+            Err(_) => Err(QueryError::Timeout {
+                query_id: self.query_id.clone(),
+            }),
         }
     }
 
