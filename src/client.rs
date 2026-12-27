@@ -1771,6 +1771,75 @@ mod tests {
         assert_eq!(job.id(), query_id);
     }
 
+    async fn queries_endpoint_answering_503(body: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/queries"))
+            .respond_with(body)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn test_a_503_that_names_cluster_mode_is_cluster_mode_required() {
+        for error in [
+            "Async queries API requires distributed mode with `runtime.scheduler.state_location` or `runtime.state.location` configured. Start with: spiced --role scheduler",
+            "Jobs API requires cluster mode with scheduler.state_location configured",
+            "Async queries API is only available when running as scheduler. Start with: spiced --role scheduler",
+        ] {
+            let server = queries_endpoint_answering_503(
+                ResponseTemplate::new(503).set_body_json(json!({ "error": error })),
+            )
+            .await;
+            let client = test_client(Some(&server.uri()));
+
+            let submitted = client.query("SELECT 1").await;
+            assert!(
+                matches!(submitted, Err(QueryError::ClusterModeRequired)),
+                "{error}: {submitted:?}"
+            );
+            let listed = client.queries(None, None).await;
+            assert!(
+                matches!(listed, Err(QueryError::ClusterModeRequired)),
+                "{error}: {listed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_503_for_another_reason_is_not_cluster_mode_required() {
+        for (template, reason) in [
+            (
+                ResponseTemplate::new(503).set_body_json(
+                    json!({ "error": "Queries API is initializing. Please retry shortly." }),
+                ),
+                "Queries API is initializing",
+            ),
+            (
+                ResponseTemplate::new(503).set_body_string("Runtime is shutting down"),
+                "Runtime is shutting down",
+            ),
+        ] {
+            let server = queries_endpoint_answering_503(template).await;
+            let client = test_client(Some(&server.uri()));
+
+            match client.query("SELECT 1").await {
+                Err(QueryError::SubmitFailed {
+                    status_code: 503,
+                    response_body,
+                }) => assert!(response_body.contains(reason), "{response_body}"),
+                other => panic!("expected SubmitFailed carrying {reason:?}, got {other:?}"),
+            }
+            match client.queries(None, None).await {
+                Err(QueryError::HttpRequestFailed {
+                    status_code: 503,
+                    response_body,
+                }) => assert!(response_body.contains(reason), "{response_body}"),
+                other => panic!("expected HttpRequestFailed carrying {reason:?}, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_query_with_options_submits_all_fields() {
         let server = MockServer::start().await;

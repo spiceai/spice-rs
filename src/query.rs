@@ -474,6 +474,12 @@ pub(crate) async fn error_body(response: reqwest::Response) -> String {
     }
 }
 
+/// The runtime also answers `503` while the queries API initializes and while it shuts down.
+fn names_cluster_mode(response_body: &str) -> bool {
+    let body = response_body.to_ascii_lowercase();
+    body.contains("scheduler") || body.contains("cluster mode")
+}
+
 /// HTTP client configuration for async queries.
 #[derive(Clone)]
 pub(crate) struct QueryHttpClient {
@@ -610,9 +616,11 @@ impl QueryHttpClient {
             202 => response.json().await.map_err(|e| QueryError::ParseError {
                 message: e.to_string(),
             }),
-            503 => Err(QueryError::ClusterModeRequired),
             status_code => {
                 let response_body = error_body(response).await;
+                if status_code == 503 && names_cluster_mode(&response_body) {
+                    return Err(QueryError::ClusterModeRequired);
+                }
                 Err(QueryError::SubmitFailed {
                     status_code,
                     response_body,
@@ -1166,9 +1174,11 @@ impl QueryHttpClient {
                     total_count: list_response.total_count,
                 })
             }
-            503 => Err(QueryError::ClusterModeRequired),
             status_code => {
                 let response_body = error_body(response).await;
+                if status_code == 503 && names_cluster_mode(&response_body) {
+                    return Err(QueryError::ClusterModeRequired);
+                }
                 Err(QueryError::HttpRequestFailed {
                     status_code,
                     response_body,
