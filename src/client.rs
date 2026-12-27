@@ -1019,11 +1019,21 @@ fn default_http_url_for(flight: &Uri) -> Option<&'static str> {
 /// port (<https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3>).
 fn is_same_endpoint(a: &Uri, b: &Uri) -> bool {
     let port = |uri: &Uri| {
-        uri.port_u16().or(match uri.scheme_str() {
-            Some("https") => Some(443),
-            Some("http") => Some(80),
-            _ => None,
-        })
+        let authority = uri.authority()?.as_str();
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, rest)| rest);
+        let after_host = host_port
+            .rsplit_once(']')
+            .map_or(host_port, |(_, rest)| rest);
+        match after_host.rsplit_once(':') {
+            None | Some((_, "")) => match uri.scheme_str() {
+                Some("https") => Some(Some(443)),
+                Some("http") => Some(Some(80)),
+                _ => Some(None),
+            },
+            Some((_, port)) => port.parse::<u16>().ok().map(Some),
+        }
     };
     let userinfo = |uri: &Uri| {
         uri.authority()
@@ -1033,7 +1043,7 @@ fn is_same_endpoint(a: &Uri, b: &Uri) -> bool {
     a.scheme() == b.scheme()
         && userinfo(a) == userinfo(b)
         && a.host().map(str::to_ascii_lowercase) == b.host().map(str::to_ascii_lowercase)
-        && port(a) == port(b)
+        && matches!((port(a), port(b)), (Some(a), Some(b)) if a == b)
         && a.path() == b.path()
         && a.query() == b.query()
 }
@@ -3140,6 +3150,8 @@ mod tests {
                 Some(SPICE_CLOUD_HTTP_ADDR),
             ),
             ("https://flight.spiceai.io:8443", None),
+            ("https://flight.spiceai.io:99999", None),
+            ("https://flight.spiceai.io:443,other.example", None),
             ("http://flight.spiceai.io:443", None),
             ("https://localhost:50051", None),
             ("https://flight.spiceai.io:443/prefix", None),
