@@ -1010,9 +1010,32 @@ fn default_http_url_for(flight: &Uri) -> Option<&'static str> {
     .find(|(flight_addr, _)| {
         flight_addr
             .parse::<Uri>()
-            .is_ok_and(|known| known == *flight)
+            .is_ok_and(|known| is_same_endpoint(&known, flight))
     })
     .map(|(_, http_addr)| http_addr)
+}
+
+/// Whether two URIs name the same endpoint, with a scheme's default port equal to no
+/// port (<https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3>).
+fn is_same_endpoint(a: &Uri, b: &Uri) -> bool {
+    let port = |uri: &Uri| {
+        uri.port_u16().or(match uri.scheme_str() {
+            Some("https") => Some(443),
+            Some("http") => Some(80),
+            _ => None,
+        })
+    };
+    let userinfo = |uri: &Uri| {
+        uri.authority()
+            .and_then(|authority| authority.as_str().rsplit_once('@'))
+            .map(|(userinfo, _)| userinfo.to_string())
+    };
+    a.scheme() == b.scheme()
+        && userinfo(a) == userinfo(b)
+        && a.host().map(str::to_ascii_lowercase) == b.host().map(str::to_ascii_lowercase)
+        && port(a) == port(b)
+        && a.path() == b.path()
+        && a.query() == b.query()
 }
 
 /// Rejects an HTTP endpoint whose scheme is not `http` or `https`, at `build()`, so a
@@ -3088,6 +3111,38 @@ mod tests {
             ("grpc+tls://runtime.example:443", None),
             ("http://localhost:50052", None),
             ("unix:///tmp/flight.sock", None),
+        ] {
+            let client = SpiceClientBuilder::new()
+                .flight_url(flight_url)
+                .build()
+                .await
+                .unwrap_or_else(|e| panic!("{flight_url}: {e}"));
+            assert_eq!(
+                client.http_client.as_ref().map(|http| http.base_url()),
+                http_url,
+                "{flight_url}"
+            );
+        }
+    }
+
+    /// A scheme's default port names the same endpoint written out or left off
+    /// (<https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3>).
+    #[tokio::test]
+    async fn flight_url_with_its_default_port_derives_the_same_http_url() {
+        for (flight_url, http_url) in [
+            ("https://flight.spiceai.io:443", Some(SPICE_CLOUD_HTTP_ADDR)),
+            (
+                "grpc+tls://flight.spiceai.io:443",
+                Some(SPICE_CLOUD_HTTP_ADDR),
+            ),
+            (
+                "https://Flight.SpiceAI.io:443/",
+                Some(SPICE_CLOUD_HTTP_ADDR),
+            ),
+            ("https://flight.spiceai.io:8443", None),
+            ("http://flight.spiceai.io:443", None),
+            ("https://localhost:50051", None),
+            ("https://flight.spiceai.io:443/prefix", None),
         ] {
             let client = SpiceClientBuilder::new()
                 .flight_url(flight_url)
