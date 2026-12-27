@@ -1932,7 +1932,7 @@ mod tests {
             .get_query(query_id)
             .expect("resume query handle")
             .with_poll_interval(Duration::from_millis(1))
-            .wait_timeout(Duration::from_millis(10))
+            .wait_timeout(Duration::from_secs(10))
             .await
             .expect("wait for query completion with timeout");
         assert_eq!(wait_timeout_result.total_rows, 2);
@@ -2001,6 +2001,73 @@ mod tests {
             .expect_err("query wait should time out while still running");
 
         assert!(matches!(err, QueryError::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_query_job_wait_timeout_does_not_outlast_its_timeout_by_a_poll_interval() {
+        let server = MockServer::start().await;
+        let query_id = "qry_timeout_poll";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/queries/{query_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query_id": query_id,
+                "status": "RUNNING"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(Some(&server.uri()));
+        let start = std::time::Instant::now();
+        let err = client
+            .get_query(query_id)
+            .expect("create query handle")
+            .with_poll_interval(Duration::from_secs(3))
+            .wait_timeout(Duration::from_millis(100))
+            .await
+            .expect_err("query wait should time out while still running");
+
+        assert!(matches!(err, QueryError::Timeout { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a 100ms timeout returned after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_job_wait_timeout_returns_when_the_status_request_stalls() {
+        let server = MockServer::start().await;
+        let query_id = "qry_timeout_stalled";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/queries/{query_id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(json!({
+                        "query_id": query_id,
+                        "status": "RUNNING"
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = test_client(Some(&server.uri()));
+        let start = std::time::Instant::now();
+        let err = client
+            .get_query(query_id)
+            .expect("create query handle")
+            .wait_timeout(Duration::from_millis(100))
+            .await
+            .expect_err("query wait should time out while the status request is pending");
+
+        assert!(matches!(err, QueryError::Timeout { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a 100ms timeout returned after {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]
