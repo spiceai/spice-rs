@@ -1023,16 +1023,13 @@ fn is_same_endpoint(a: &Uri, b: &Uri) -> bool {
         let host_port = authority
             .rsplit_once('@')
             .map_or(authority, |(_, rest)| rest);
-        let after_host = host_port
-            .rsplit_once(']')
-            .map_or(host_port, |(_, rest)| rest);
-        match after_host.rsplit_once(':') {
-            None | Some((_, "")) => match uri.scheme_str() {
+        match host_port.get(uri.host()?.len()..)? {
+            "" | ":" => match uri.scheme_str() {
                 Some("https") => Some(Some(443)),
                 Some("http") => Some(Some(80)),
                 _ => Some(None),
             },
-            Some((_, port)) => port.parse::<u16>().ok().map(Some),
+            port => port.strip_prefix(':')?.parse::<u16>().ok().map(Some),
         }
     };
     let userinfo = |uri: &Uri| {
@@ -3152,6 +3149,9 @@ mod tests {
             ("https://flight.spiceai.io:8443", None),
             ("https://flight.spiceai.io:99999", None),
             ("https://flight.spiceai.io:443,other.example", None),
+            ("https://flight.spiceai.io:[8443]", None),
+            ("https://flight.spiceai.io:[8443]:443", None),
+            ("http://localhost:[x]:50051", None),
             ("http://flight.spiceai.io:443", None),
             ("https://localhost:50051", None),
             ("https://flight.spiceai.io:443/prefix", None),
