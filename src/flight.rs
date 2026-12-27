@@ -1,6 +1,5 @@
 use crate::client::Error as SpiceClientError;
 use crate::config::GenericError;
-use crate::config::get_user_agent;
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use arrow_flight::Action;
@@ -82,18 +81,15 @@ impl SqlFlightClient {
     pub fn new(
         chan: Channel,
         api_key: Option<String>,
-        user_agent: Option<String>,
+        user_agent: Option<&str>,
         cache_control: Option<String>,
         max_retries: u32,
     ) -> Self {
-        // Prepend the user agent with the provided user agent if it exists
-        let user_agent = match user_agent {
-            Some(ua) => format!("{ua} {}", get_user_agent()),
-            None => get_user_agent(),
-        };
-
         let mut headers = HashMap::new();
-        headers.insert("User-Agent".to_string(), user_agent);
+        headers.insert(
+            "User-Agent".to_string(),
+            crate::config::user_agent(user_agent),
+        );
 
         if let Some(cache_control) = cache_control {
             headers.insert("Cache-Control".to_string(), cache_control);

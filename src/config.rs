@@ -34,16 +34,23 @@ fn get_os_release() -> String {
         .map_or_else(|| "unknown".to_string(), |version| version.to_string())
 }
 
-/// The `User-Agent` of HTTP requests: the caller's user agent, when a header can carry it,
-/// ahead of the SDK's own.
+/// The SDK's user agent, with the caller's ahead of it when a header can carry it.
+pub(crate) fn user_agent(custom: Option<&str>) -> String {
+    let sdk = get_user_agent();
+    match custom {
+        Some(custom) if reqwest::header::HeaderValue::from_str(custom).is_ok() => {
+            format!("{custom} {sdk}")
+        }
+        _ => sdk,
+    }
+}
+
+/// The `User-Agent` of HTTP requests.
 pub(crate) fn http_user_agent(custom: Option<&str>) -> reqwest::header::HeaderValue {
     use reqwest::header::HeaderValue;
 
-    let sdk = get_user_agent();
-    custom
-        .and_then(|custom| HeaderValue::from_str(&format!("{custom} {sdk}")).ok())
-        .or_else(|| HeaderValue::from_str(&sdk).ok())
-        .unwrap_or_else(|| HeaderValue::from_static("spice-rs"))
+    HeaderValue::from_str(&user_agent(custom))
+        .unwrap_or_else(|_| HeaderValue::from_static("spice-rs"))
 }
 
 pub(crate) fn get_user_agent() -> String {
