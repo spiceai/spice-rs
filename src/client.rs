@@ -1273,7 +1273,7 @@ impl SpiceClientBuilder {
                 SqlFlightClient::new(
                     flight_channel,
                     self.api_key.clone(),
-                    self.user_agent.clone(),
+                    self.user_agent.as_deref(),
                     self.cache_control.clone(),
                     self.max_retries,
                 )
