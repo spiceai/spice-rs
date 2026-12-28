@@ -1010,9 +1010,39 @@ fn default_http_url_for(flight: &Uri) -> Option<&'static str> {
     .find(|(flight_addr, _)| {
         flight_addr
             .parse::<Uri>()
-            .is_ok_and(|known| known == *flight)
+            .is_ok_and(|known| is_same_endpoint(&known, flight))
     })
     .map(|(_, http_addr)| http_addr)
+}
+
+/// Whether two URIs name the same endpoint, with a scheme's default port equal to no
+/// port (<https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3>).
+fn is_same_endpoint(a: &Uri, b: &Uri) -> bool {
+    let port = |uri: &Uri| {
+        let authority = uri.authority()?.as_str();
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, rest)| rest);
+        match host_port.get(uri.host()?.len()..)? {
+            "" | ":" => match uri.scheme_str() {
+                Some("https") => Some(Some(443)),
+                Some("http") => Some(Some(80)),
+                _ => Some(None),
+            },
+            port => port.strip_prefix(':')?.parse::<u16>().ok().map(Some),
+        }
+    };
+    let userinfo = |uri: &Uri| {
+        uri.authority()
+            .and_then(|authority| authority.as_str().rsplit_once('@'))
+            .map(|(userinfo, _)| userinfo.to_string())
+    };
+    a.scheme() == b.scheme()
+        && userinfo(a) == userinfo(b)
+        && a.host().map(str::to_ascii_lowercase) == b.host().map(str::to_ascii_lowercase)
+        && matches!((port(a), port(b)), (Some(a), Some(b)) if a == b)
+        && a.path() == b.path()
+        && a.query() == b.query()
 }
 
 /// Rejects an HTTP endpoint whose scheme is not `http` or `https`, at `build()`, so a
@@ -1095,6 +1125,8 @@ impl SpiceClientBuilder {
     }
 
     /// Configures the `SpiceClient` to use the given custom user agent.
+    ///
+    /// It is sent ahead of the SDK's own user agent on Flight and HTTP requests.
     #[must_use]
     pub fn user_agent(mut self, user_agent: &str) -> Self {
         self.user_agent = Some(user_agent.to_string());
@@ -1243,7 +1275,8 @@ impl SpiceClientBuilder {
             validate_http_url(&http_url)?;
             // Built from the shared helper so the API key cannot follow a redirect off the
             // origin it was configured for (#12502).
-            let mut builder = crate::redirect::credentialed_client_builder();
+            let mut builder = crate::redirect::credentialed_client_builder()
+                .user_agent(crate::config::http_user_agent(self.user_agent.as_deref()));
             if let (Some(cert_path), Some(key_path)) =
                 (&self.tls_client_certificate_file, &self.tls_client_key_file)
             {
@@ -1270,7 +1303,7 @@ impl SpiceClientBuilder {
                 SqlFlightClient::new(
                     flight_channel,
                     self.api_key.clone(),
-                    self.user_agent.clone(),
+                    self.user_agent.as_deref(),
                     self.cache_control.clone(),
                     self.max_retries,
                 )
@@ -1768,6 +1801,75 @@ mod tests {
         assert_eq!(job.id(), query_id);
     }
 
+    async fn queries_endpoint_answering_503(body: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/queries"))
+            .respond_with(body)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn test_a_503_that_names_cluster_mode_is_cluster_mode_required() {
+        for error in [
+            "Async queries API requires distributed mode with `runtime.scheduler.state_location` or `runtime.state.location` configured. Start with: spiced --role scheduler",
+            "Jobs API requires cluster mode with scheduler.state_location configured",
+            "Async queries API is only available when running as scheduler. Start with: spiced --role scheduler",
+        ] {
+            let server = queries_endpoint_answering_503(
+                ResponseTemplate::new(503).set_body_json(json!({ "error": error })),
+            )
+            .await;
+            let client = test_client(Some(&server.uri()));
+
+            let submitted = client.query("SELECT 1").await;
+            assert!(
+                matches!(submitted, Err(QueryError::ClusterModeRequired)),
+                "{error}: {submitted:?}"
+            );
+            let listed = client.queries(None, None).await;
+            assert!(
+                matches!(listed, Err(QueryError::ClusterModeRequired)),
+                "{error}: {listed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_503_for_another_reason_is_not_cluster_mode_required() {
+        for (template, reason) in [
+            (
+                ResponseTemplate::new(503).set_body_json(
+                    json!({ "error": "Queries API is initializing. Please retry shortly." }),
+                ),
+                "Queries API is initializing",
+            ),
+            (
+                ResponseTemplate::new(503).set_body_string("Runtime is shutting down"),
+                "Runtime is shutting down",
+            ),
+        ] {
+            let server = queries_endpoint_answering_503(template).await;
+            let client = test_client(Some(&server.uri()));
+
+            match client.query("SELECT 1").await {
+                Err(QueryError::SubmitFailed {
+                    status_code: 503,
+                    response_body,
+                }) => assert!(response_body.contains(reason), "{response_body}"),
+                other => panic!("expected SubmitFailed carrying {reason:?}, got {other:?}"),
+            }
+            match client.queries(None, None).await {
+                Err(QueryError::HttpRequestFailed {
+                    status_code: 503,
+                    response_body,
+                }) => assert!(response_body.contains(reason), "{response_body}"),
+                other => panic!("expected HttpRequestFailed carrying {reason:?}, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_query_with_options_submits_all_fields() {
         let server = MockServer::start().await;
@@ -1929,7 +2031,7 @@ mod tests {
             .get_query(query_id)
             .expect("resume query handle")
             .with_poll_interval(Duration::from_millis(1))
-            .wait_timeout(Duration::from_millis(10))
+            .wait_timeout(Duration::from_secs(10))
             .await
             .expect("wait for query completion with timeout");
         assert_eq!(wait_timeout_result.total_rows, 2);
@@ -1998,6 +2100,73 @@ mod tests {
             .expect_err("query wait should time out while still running");
 
         assert!(matches!(err, QueryError::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_query_job_wait_timeout_does_not_outlast_its_timeout_by_a_poll_interval() {
+        let server = MockServer::start().await;
+        let query_id = "qry_timeout_poll";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/queries/{query_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "query_id": query_id,
+                "status": "RUNNING"
+            })))
+            .mount(&server)
+            .await;
+
+        let client = test_client(Some(&server.uri()));
+        let start = std::time::Instant::now();
+        let err = client
+            .get_query(query_id)
+            .expect("create query handle")
+            .with_poll_interval(Duration::from_secs(3))
+            .wait_timeout(Duration::from_millis(100))
+            .await
+            .expect_err("query wait should time out while still running");
+
+        assert!(matches!(err, QueryError::Timeout { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a 100ms timeout returned after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_job_wait_timeout_returns_when_the_status_request_stalls() {
+        let server = MockServer::start().await;
+        let query_id = "qry_timeout_stalled";
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/queries/{query_id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(json!({
+                        "query_id": query_id,
+                        "status": "RUNNING"
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let client = test_client(Some(&server.uri()));
+        let start = std::time::Instant::now();
+        let err = client
+            .get_query(query_id)
+            .expect("create query handle")
+            .wait_timeout(Duration::from_millis(100))
+            .await
+            .expect_err("query wait should time out while the status request is pending");
+
+        assert!(matches!(err, QueryError::Timeout { .. }));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a 100ms timeout returned after {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -2949,6 +3118,43 @@ mod tests {
             ("grpc+tls://runtime.example:443", None),
             ("http://localhost:50052", None),
             ("unix:///tmp/flight.sock", None),
+        ] {
+            let client = SpiceClientBuilder::new()
+                .flight_url(flight_url)
+                .build()
+                .await
+                .unwrap_or_else(|e| panic!("{flight_url}: {e}"));
+            assert_eq!(
+                client.http_client.as_ref().map(|http| http.base_url()),
+                http_url,
+                "{flight_url}"
+            );
+        }
+    }
+
+    /// A scheme's default port names the same endpoint written out or left off
+    /// (<https://www.rfc-editor.org/rfc/rfc3986#section-6.2.3>).
+    #[tokio::test]
+    async fn flight_url_with_its_default_port_derives_the_same_http_url() {
+        for (flight_url, http_url) in [
+            ("https://flight.spiceai.io:443", Some(SPICE_CLOUD_HTTP_ADDR)),
+            (
+                "grpc+tls://flight.spiceai.io:443",
+                Some(SPICE_CLOUD_HTTP_ADDR),
+            ),
+            (
+                "https://Flight.SpiceAI.io:443/",
+                Some(SPICE_CLOUD_HTTP_ADDR),
+            ),
+            ("https://flight.spiceai.io:8443", None),
+            ("https://flight.spiceai.io:99999", None),
+            ("https://flight.spiceai.io:443,other.example", None),
+            ("https://flight.spiceai.io:[8443]", None),
+            ("https://flight.spiceai.io:[8443]:443", None),
+            ("http://localhost:[x]:50051", None),
+            ("http://flight.spiceai.io:443", None),
+            ("https://localhost:50051", None),
+            ("https://flight.spiceai.io:443/prefix", None),
         ] {
             let client = SpiceClientBuilder::new()
                 .flight_url(flight_url)
