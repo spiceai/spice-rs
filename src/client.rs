@@ -1139,9 +1139,10 @@ impl SpiceClientBuilder {
     /// `grpcs://` connect over TLS, `http://`, `grpc://` or `grpc+tcp://` without
     /// encryption, and `unix:///path/to/socket` to a local Unix domain socket. `build()`
     /// rejects any other scheme, or a URL without one, before anything is dialed.
+    /// White space around the URL, such as a trailing line break, is ignored.
     #[must_use]
     pub fn flight_url(mut self, flight_url: &str) -> Self {
-        self.flight_url = Some(flight_url.to_string());
+        self.flight_url = Some(flight_url.trim().to_string());
         self
     }
 
@@ -1180,10 +1181,10 @@ impl SpiceClientBuilder {
     ///
     /// This endpoint is required for using async query management and dataset refresh APIs.
     /// Typically this is `http://localhost:8090` for local development or the
-    /// HTTP API endpoint for your Spice.ai cluster.
+    /// HTTP API endpoint for your Spice.ai cluster. White space around the URL is ignored.
     #[must_use]
     pub fn http_url(mut self, http_url: &str) -> Self {
-        self.http_url = Some(http_url.to_string());
+        self.http_url = Some(http_url.trim().to_string());
         self
     }
 

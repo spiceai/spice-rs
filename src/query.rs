@@ -512,7 +512,7 @@ impl QueryHttpClient {
     pub fn with_client(client: reqwest::Client, base_url: &str, api_key: Option<String>) -> Self {
         Self {
             client,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
             api_key,
             cache_control: None,
         }
