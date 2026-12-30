@@ -454,6 +454,21 @@ impl Stream for QueryResultStream {
     }
 }
 
+/// `reqwest::Error` leaves its cause out of `Display`, so the message is joined with its sources.
+pub(crate) fn describe(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_message = cause.to_string();
+        if !message.contains(&cause_message) {
+            message.push_str(": ");
+            message.push_str(&cause_message);
+        }
+        source = cause.source();
+    }
+    message
+}
+
 /// Reads the body of a response whose status the caller has already classified
 /// as an error.
 ///
@@ -470,7 +485,7 @@ impl Stream for QueryResultStream {
 pub(crate) async fn error_body(response: reqwest::Response) -> String {
     match response.text().await {
         Ok(body) => body.trim().to_string(),
-        Err(e) => format!("<error body could not be read: {e}>"),
+        Err(e) => format!("<error body could not be read: {}>", describe(&e)),
     }
 }
 
@@ -609,12 +624,12 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             202 => response.json().await.map_err(|e| QueryError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             status_code => {
                 let response_body = error_body(response).await;
@@ -637,12 +652,12 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => response.json().await.map_err(|e| QueryError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             404 => Err(QueryError::NotFound {
                 query_id: query_id.to_string(),
@@ -665,12 +680,12 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => response.json().await.map_err(|e| QueryError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             404 => Err(QueryError::NotFound {
                 query_id: query_id.to_string(),
@@ -711,12 +726,12 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => response.json().await.map_err(|e| QueryError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             404 => Err(QueryError::NotFound {
                 query_id: query_id.to_string(),
@@ -757,14 +772,14 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => {
                 let chunk: ResultChunkResponse =
                     response.json().await.map_err(|e| QueryError::ParseError {
-                        message: e.to_string(),
+                        message: describe(&e),
                     })?;
                 json_data_array_to_batches(chunk.data_array.as_deref(), schema)
             }
@@ -795,12 +810,12 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => response.json().await.map_err(|e| QueryError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             404 => Err(QueryError::NotFound {
                 query_id: query_id.to_string(),
@@ -828,7 +843,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| ActiveQueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
@@ -836,7 +851,7 @@ impl QueryHttpClient {
                 .json()
                 .await
                 .map_err(|e| ActiveQueryError::ParseError {
-                    message: e.to_string(),
+                    message: describe(&e),
                 }),
             403 => Err(ActiveQueryError::WriteAccessRequired),
             status_code => {
@@ -886,7 +901,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| ActiveQueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
@@ -894,7 +909,7 @@ impl QueryHttpClient {
                 .json()
                 .await
                 .map_err(|e| ActiveQueryError::ParseError {
-                    message: e.to_string(),
+                    message: describe(&e),
                 }),
             400 => Err(ActiveQueryError::InvalidQueryId {
                 query_id: query_id.to_string(),
@@ -946,13 +961,13 @@ impl QueryHttpClient {
             .await
             .map_err(|e| DatasetError::HttpError {
                 dataset_name: dataset_name.to_string(),
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 | 201 => response.json().await.map_err(|e| DatasetError::ParseError {
                 dataset_name: dataset_name.to_string(),
-                message: e.to_string(),
+                message: describe(&e),
             }),
             400 => {
                 let response_body = error_body(response).await;
@@ -993,7 +1008,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| SearchError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1016,7 +1031,7 @@ impl QueryHttpClient {
             .bytes()
             .await
             .map_err(|e| SearchError::ParseError {
-                message: format!("the response body could not be read: {e}"),
+                message: format!("the response body could not be read: {}", describe(&e)),
             })?;
         serde_json::from_slice(&body).map_err(|e| SearchError::ParseError {
             message: e.to_string(),
@@ -1037,7 +1052,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| NsqlError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1050,10 +1065,10 @@ impl QueryHttpClient {
                 // string.
                 if status_code == 200 {
                     return Err(NsqlError::ParseError {
-                        message: e.to_string(),
+                        message: describe(&e),
                     });
                 }
-                format!("<error body could not be read: {e}>")
+                format!("<error body could not be read: {}>", describe(&e))
             }
         };
 
@@ -1097,7 +1112,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| NsqlError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1106,10 +1121,10 @@ impl QueryHttpClient {
             Err(e) => {
                 if status_code == 200 {
                     return Err(NsqlError::ParseError {
-                        message: e.to_string(),
+                        message: describe(&e),
                     });
                 }
-                format!("<error body could not be read: {e}>")
+                format!("<error body could not be read: {}>", describe(&e))
             }
         };
 
@@ -1150,14 +1165,14 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => {
                 let list_response: ListQueriesApiResponse =
                     response.json().await.map_err(|e| QueryError::ParseError {
-                        message: e.to_string(),
+                        message: describe(&e),
                     })?;
 
                 Ok(QueryListResponse {

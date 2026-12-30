@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 use std::fmt;
 
-use crate::query::{QueryHttpClient, error_body};
+use crate::query::{QueryHttpClient, describe, error_body};
 
 /// Errors returned when querying runtime health or status.
 #[derive(Debug, Snafu)]
@@ -145,12 +145,12 @@ impl QueryHttpClient {
             .await
             .map_err(|e| StatusError::HttpError {
                 url: url.clone(),
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
             200 => response.json().await.map_err(|e| StatusError::ParseError {
-                message: e.to_string(),
+                message: describe(&e),
             }),
             status_code => {
                 let response_body = error_body(response).await;
@@ -173,7 +173,7 @@ impl QueryHttpClient {
             .await
             .map_err(|e| StatusError::HttpError {
                 url: url.clone(),
-                message: e.to_string(),
+                message: describe(&e),
             })?;
 
         match response.status().as_u16() {
