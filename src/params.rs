@@ -4,7 +4,7 @@ use arrow::array::{
     LargeStringArray, StringArray, Time64NanosecondArray, TimestampNanosecondArray, UInt8Array,
     UInt16Array, UInt32Array, UInt64Array, new_null_array,
 };
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use chrono::{
@@ -149,6 +149,11 @@ pub enum QueryParameter {
 }
 
 impl QueryParameter {
+    /// A NULL of `data_type`.
+    ///
+    /// `data_type` must be a type Arrow defines. One it does not, such as
+    /// `Time32(Microsecond)` or a dictionary with a string key, is reported as
+    /// [`QueryParameterError::BatchCreation`] when the parameters are bound.
     #[must_use]
     pub fn null(data_type: DataType) -> Self {
         Self::Null(data_type)
@@ -248,6 +253,13 @@ impl QueryParameter {
 
     fn into_field_and_array(self, index: usize) -> Result<(Field, ArrayRef), QueryParameterError> {
         let field_name = format!("${}", index + 1);
+        if let Self::Null(data_type) = &self {
+            check_null_type(data_type).map_err(|reason| QueryParameterError::BatchCreation {
+                source: ArrowError::InvalidArgumentError(format!(
+                    "{field_name} cannot be bound as a NULL of type {data_type}: {reason}"
+                )),
+            })?;
+        }
         let data_type = self.data_type();
         let array = self.into_array();
         ensure!(
@@ -305,6 +317,59 @@ impl QueryParameter {
             Self::Array(array) => array,
             Self::Null(data_type) => new_null_array(&data_type, 1),
         }
+    }
+}
+
+/// Says why Arrow cannot build a null array of `data_type`, which
+/// [`QueryParameter::Null`] needs. [`DataType`] can spell types Arrow does not
+/// define, such as `Time32(Microsecond)`, and `new_null_array` panics on them.
+fn check_null_type(data_type: &DataType) -> Result<(), String> {
+    match data_type {
+        DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+        | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond) => Ok(()),
+        DataType::Time32(_) => {
+            Err("Time32 holds seconds or milliseconds; use Time64 for finer units".to_string())
+        }
+        DataType::Time64(_) => Err(
+            "Time64 holds microseconds or nanoseconds; use Time32 for coarser units".to_string(),
+        ),
+        DataType::FixedSizeBinary(size) | DataType::FixedSizeList(_, size) if *size < 0 => {
+            Err(format!("its size, {size}, is negative"))
+        }
+        DataType::Dictionary(key, _) if !key.is_dictionary_key_type() => {
+            Err(format!("a dictionary key is an integer, not {key}"))
+        }
+        DataType::RunEndEncoded(run_ends, _) if !run_ends.data_type().is_run_ends_type() => {
+            Err(format!(
+                "run ends are Int16, Int32 or Int64, not {}",
+                run_ends.data_type()
+            ))
+        }
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => fields
+                .iter()
+                .try_for_each(|f| check_null_type(f.data_type())),
+            other => Err(format!(
+                "map entries are a struct of a key and a value, not {other}"
+            )),
+        },
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _) => check_null_type(field.data_type()),
+        DataType::Dictionary(_, value) => check_null_type(value),
+        DataType::RunEndEncoded(_, values) => check_null_type(values.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .try_for_each(|f| check_null_type(f.data_type())),
+        DataType::Union(fields, _) if fields.is_empty() => {
+            Err("a union has at least one field".to_string())
+        }
+        DataType::Union(fields, _) => fields
+            .iter()
+            .try_for_each(|(_, f)| check_null_type(f.data_type())),
+        _ => Ok(()),
     }
 }
 
@@ -1218,6 +1283,134 @@ mod tests {
             assert_eq!(batch.num_rows(), 1);
             assert_eq!(batch.schema().field(0).data_type(), &data_type);
             assert_eq!(batch.column(0).data_type(), &data_type);
+            assert_eq!(batch.column(0).len(), 1);
+        }
+    }
+
+    /// Types `DataType` can spell but Arrow cannot build an array of.
+    fn undefined_arrow_data_types() -> Vec<DataType> {
+        let int = || Arc::new(Field::new_list_field(DataType::Int32, true));
+        let bad_time = DataType::Time32(TimeUnit::Nanosecond);
+        let bad_item = || {
+            Arc::new(Field::new_list_field(
+                DataType::Time32(TimeUnit::Nanosecond),
+                true,
+            ))
+        };
+        let utf8_values = || Arc::new(Field::new("values", DataType::Utf8, true));
+        let map_of = |fields: Vec<Field>| {
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(fields.into()),
+                    false,
+                )),
+                false,
+            )
+        };
+        let union_of_bad_time = |mode| {
+            DataType::Union(
+                UnionFields::try_new(vec![0], vec![Field::new("time", bad_time.clone(), true)])
+                    .expect("union fields should be valid"),
+                mode,
+            )
+        };
+
+        vec![
+            DataType::Time32(TimeUnit::Microsecond),
+            DataType::Time32(TimeUnit::Nanosecond),
+            DataType::Time64(TimeUnit::Second),
+            DataType::Time64(TimeUnit::Millisecond),
+            DataType::FixedSizeBinary(-1),
+            DataType::FixedSizeList(int(), -1),
+            DataType::Dictionary(Box::new(DataType::Utf8), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::Float32), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(bad_time.clone())),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Utf8, false)),
+                utf8_values(),
+            ),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int8, false)),
+                utf8_values(),
+            ),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", bad_time.clone(), true)),
+            ),
+            DataType::Map(int(), false),
+            map_of(vec![Field::new("key", DataType::Utf8, false)]),
+            map_of(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", bad_time.clone(), true),
+            ]),
+            DataType::List(bad_item()),
+            DataType::LargeList(bad_item()),
+            DataType::ListView(bad_item()),
+            DataType::LargeListView(bad_item()),
+            DataType::FixedSizeList(bad_item(), 2),
+            DataType::Struct(vec![bad_item()].into()),
+            DataType::Union(UnionFields::empty(), UnionMode::Dense),
+            DataType::Union(UnionFields::empty(), UnionMode::Sparse),
+            union_of_bad_time(UnionMode::Dense),
+            union_of_bad_time(UnionMode::Sparse),
+        ]
+    }
+
+    #[test]
+    fn test_null_of_a_type_arrow_does_not_define_is_an_error() {
+        let mut wrong = Vec::new();
+        for data_type in undefined_arrow_data_types() {
+            let shown = data_type.to_string();
+            let outcome = std::panic::catch_unwind(move || {
+                QueryParameters::new()
+                    .push(7_i64)
+                    .push(QueryParameter::null(data_type))
+                    .into_record_batch()
+            });
+            match outcome {
+                Ok(Err(QueryParameterError::BatchCreation { source })) => {
+                    let message = source.to_string();
+                    if !message.contains("$2 cannot be bound as a NULL of type") {
+                        wrong.push(format!("{shown}: unexpected message: {message}"));
+                    }
+                }
+                Ok(Err(other)) => wrong.push(format!("{shown}: unexpected error: {other}")),
+                Ok(Ok(_)) => wrong.push(format!("{shown}: bound")),
+                Err(_) => wrong.push(format!("{shown}: panicked")),
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} types: {wrong:#?}",
+            wrong.len(),
+            undefined_arrow_data_types().len()
+        );
+    }
+
+    #[test]
+    fn test_null_parameter_names_the_unit_a_time_type_holds() {
+        let err = QueryParameters::from(QueryParameter::null(DataType::Time32(
+            TimeUnit::Microsecond,
+        )))
+        .into_record_batch()
+        .expect_err("Time32 has no microsecond unit");
+        assert_eq!(
+            err.to_string(),
+            "Failed to construct query parameter batch: Invalid argument error: $1 cannot be \
+             bound as a NULL of type Time32(µs): Time32 holds seconds or milliseconds; use \
+             Time64 for finer units"
+        );
+    }
+
+    #[test]
+    fn test_null_parameters_cover_entire_arrow_type_set() {
+        for data_type in full_arrow_data_types() {
+            let batch = batch_from(QueryParameters::from(QueryParameter::null(
+                data_type.clone(),
+            )));
+
+            assert_eq!(batch.schema().field(0).data_type(), &data_type);
             assert_eq!(batch.column(0).len(), 1);
         }
     }

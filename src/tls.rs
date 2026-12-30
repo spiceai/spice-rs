@@ -73,11 +73,12 @@ pub struct FlightChannelBuilder {
 }
 
 impl FlightChannelBuilder {
-    /// Creates a new builder for the given endpoint URL.
+    /// Creates a new builder for the given endpoint URL. White space around the URL is
+    /// ignored.
     #[must_use]
     pub fn new(url: &str) -> Self {
         Self {
-            url: url.to_string(),
+            url: url.trim().to_string(),
             client_cert_path: None,
             client_key_path: None,
             ca_cert_path: None,
