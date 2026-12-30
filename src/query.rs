@@ -1325,7 +1325,7 @@ fn value_bytes(data_type: &DataType) -> u64 {
     match data_type {
         DataType::FixedSizeBinary(width) => size(*width),
         DataType::FixedSizeList(item, len) => {
-            size(*len).saturating_mul(value_bytes(item.data_type()))
+            size(*len).saturating_mul(value_bytes(item.data_type()).max(1))
         }
         DataType::Struct(fields) => fields
             .iter()
@@ -1341,6 +1341,12 @@ fn value_bytes(data_type: &DataType) -> u64 {
 /// with `in_lists`, for one row or one element of a list or map.
 fn fixed_bytes(data_type: &DataType, in_lists: bool) -> u64 {
     match data_type {
+        // With `in_lists`, also what the lists and maps inside each of its values hold.
+        DataType::FixedSizeList(item, len) if in_lists => {
+            let len = u64::try_from(*len).unwrap_or(u64::MAX);
+            value_bytes(data_type)
+                .saturating_add(len.saturating_mul(fixed_bytes(item.data_type(), true)))
+        }
         DataType::FixedSizeBinary(_) | DataType::FixedSizeList(_, _) => value_bytes(data_type),
         DataType::Struct(fields) => fields
             .iter()
@@ -3233,6 +3239,12 @@ mod tests {
             "FixedSizeBinary(2147483647)",
             "Struct(\"a\": FixedSizeBinary(1000000), \"b\": FixedSizeBinary(1000000))",
             wide.as_str(),
+            "FixedSizeList(2147483647 x Struct())",
+            "FixedSizeList(2147483647 x FixedSizeBinary(0))",
+            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Struct()))",
+            "FixedSizeList(1 x List(FixedSizeBinary(2147483647)))",
+            "FixedSizeList(1 x List(FixedSizeList(2147483647 x Int64)))",
+            "FixedSizeList(1 x Map(\"entries\": non-null Struct(\"key\": non-null Utf8, \"value\": FixedSizeBinary(2147483647)), unsorted))",
         ] {
             let column = decode(type_name, serde_json::Value::Null)
                 .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
