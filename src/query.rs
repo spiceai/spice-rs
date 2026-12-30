@@ -1267,11 +1267,64 @@ fn json_data_array_to_batches(
     Ok(batches)
 }
 
+/// The deepest nesting of a type name that is read. Arrow's parser and the functions
+/// below recurse once per level, and the name comes from the response.
+const MAX_TYPE_NESTING: usize = 32;
+
+/// The most values one row of a fixed-size type may hold. Arrow allocates a fixed-size
+/// column by its declared size, even for a null row, and the size comes from the
+/// response.
+const MAX_FIXED_SIZE: u64 = 1 << 20;
+
+fn nesting_depth(type_name: &str) -> usize {
+    let mut depth = 0_usize;
+    let mut deepest = 0_usize;
+    for byte in type_name.bytes() {
+        match byte {
+            b'(' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The largest number of values one row of `data_type` holds through its fixed-size
+/// lists and binaries.
+fn fixed_size(data_type: &DataType) -> u64 {
+    let width = |size: i32| u64::try_from(size).unwrap_or(u64::MAX);
+    match data_type {
+        DataType::FixedSizeBinary(size) => width(*size),
+        DataType::FixedSizeList(item, size) => {
+            width(*size).saturating_mul(fixed_size(item.data_type()).max(1))
+        }
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::Map(item, _) => fixed_size(item.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_size(field.data_type()))
+            .fold(0, u64::saturating_add),
+        DataType::Dictionary(_, values) => fixed_size(values),
+        DataType::RunEndEncoded(_, values) => fixed_size(values.data_type()),
+        _ => 0,
+    }
+}
+
 /// Parse a type name string (from the manifest) into an Arrow `DataType`.
 ///
 /// The server serializes types via `DataType::to_string()`, so we match
 /// on the resulting strings. Unknown types fall back to `Utf8`.
 fn parse_type_name(type_name: &str) -> DataType {
+    if nesting_depth(type_name) > MAX_TYPE_NESTING {
+        tracing::warn!("Arrow type name is nested too deeply to read, defaulting to Utf8");
+        return DataType::Utf8;
+    }
     if let Ok(data_type) = type_name.parse::<DataType>() {
         return data_type;
     }
@@ -1394,9 +1447,14 @@ fn parse_fixed_size_binary(s: &str) -> Option<DataType> {
 /// or map keeps its shape around such a value. A type arrow-json cannot read at all is
 /// `Utf8`.
 fn json_decodable(data_type: DataType) -> DataType {
+    if fixed_size(&data_type) > MAX_FIXED_SIZE {
+        tracing::warn!("Arrow type {data_type} is too large to read, defaulting to Utf8");
+        return DataType::Utf8;
+    }
     let decodable = map_data_type(data_type, &|data_type| match data_type {
         DataType::Duration(_) | DataType::Interval(_) => DataType::Utf8,
         DataType::Dictionary(_, values) => json_decodable(*values),
+        DataType::RunEndEncoded(_, values) => json_decodable(values.data_type().clone()),
         other => other,
     });
     let probe = Schema::new(vec![Field::new("c", wire_type(decodable.clone()), true)]);
@@ -1429,6 +1487,8 @@ fn map_data_type(data_type: DataType, leaf: &dyn Fn(DataType) -> DataType) -> Da
     match data_type {
         DataType::List(item) => DataType::List(field(&item)),
         DataType::LargeList(item) => DataType::LargeList(field(&item)),
+        DataType::ListView(item) => DataType::ListView(field(&item)),
+        DataType::LargeListView(item) => DataType::LargeListView(field(&item)),
         DataType::FixedSizeList(item, size) => DataType::FixedSizeList(field(&item), size),
         DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
         DataType::Map(entries, sorted) => DataType::Map(field(&entries), sorted),
@@ -3046,6 +3106,52 @@ mod tests {
     #[test]
     fn test_a_dictionary_column_is_its_value_type() {
         let column = decode("Dictionary(Int32, Utf8)", serde_json::json!("a")).expect("decode");
+        assert_eq!(column.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_a_type_name_nested_too_deeply_is_utf8() {
+        let nested = |depth: usize| format!("{}Int64{}", "List(".repeat(depth), ")".repeat(depth));
+        assert_eq!(parse_type_name(&nested(20_000)), DataType::Utf8);
+        assert_eq!(
+            parse_type_name(&nested(MAX_TYPE_NESTING + 1)),
+            DataType::Utf8
+        );
+        assert_eq!(
+            parse_type_name(&nested(MAX_TYPE_NESTING)).to_string(),
+            nested(MAX_TYPE_NESTING)
+        );
+    }
+
+    #[test]
+    fn test_a_fixed_size_type_too_large_to_allocate_is_utf8() {
+        for type_name in [
+            "FixedSizeList(2147483647 x Int64)",
+            "FixedSizeList(70000 x FixedSizeList(70000 x Null))",
+            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Null))",
+            "List(FixedSizeBinary(500000000))",
+            "FixedSizeBinary(2147483647)",
+            "Struct(\"a\": FixedSizeBinary(1000000), \"b\": FixedSizeBinary(1000000))",
+        ] {
+            let column = decode(type_name, serde_json::Value::Null)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &DataType::Utf8, "{type_name}");
+        }
+        let column =
+            decode("FixedSizeList(1536 x Float32)", serde_json::Value::Null).expect("decode");
+        assert_eq!(
+            column.data_type().to_string(),
+            "FixedSizeList(1536 x Float32)"
+        );
+    }
+
+    #[test]
+    fn test_a_run_end_encoded_duration_is_the_text_the_runtime_sends() {
+        let column = decode(
+            "RunEndEncoded(\"run_ends\": non-null Int32, \"values\": Duration(s))",
+            serde_json::json!("PT1S"),
+        )
+        .expect("decode");
         assert_eq!(column.data_type(), &DataType::Utf8);
     }
 }
