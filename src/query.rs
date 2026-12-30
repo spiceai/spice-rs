@@ -1319,22 +1319,29 @@ fn is_nesting_bounded(type_name: &str) -> bool {
     true
 }
 
-/// The bytes Arrow allocates for one value of `data_type`, null or not.
+/// The least one value is counted as, whatever its type. Reading a value takes working
+/// memory besides the value itself, and an empty struct or a zero-width binary still
+/// takes it.
+const MIN_VALUE_BYTES: u64 = 16;
+
+/// An upper estimate of the bytes Arrow allocates to read one value of `data_type`,
+/// null or not.
 fn value_bytes(data_type: &DataType) -> u64 {
     let size = |size: i32| u64::try_from(size).unwrap_or(u64::MAX);
-    match data_type {
+    let bytes = match data_type {
         DataType::FixedSizeBinary(width) => size(*width),
         DataType::FixedSizeList(item, len) => {
-            size(*len).saturating_mul(value_bytes(item.data_type()).max(1))
+            size(*len).saturating_mul(value_bytes(item.data_type()))
         }
         DataType::Struct(fields) => fields
             .iter()
             .map(|field| value_bytes(field.data_type()))
-            .fold(0, u64::saturating_add),
+            .fold(MIN_VALUE_BYTES, u64::saturating_add),
         DataType::Dictionary(_, values) => value_bytes(values),
         DataType::RunEndEncoded(_, values) => value_bytes(values.data_type()),
-        other => other.primitive_width().map_or(16, |width| width as u64),
-    }
+        other => other.primitive_width().map_or(0, |width| width as u64),
+    };
+    bytes.max(MIN_VALUE_BYTES)
 }
 
 /// The bytes the fixed-size lists and binaries of `data_type` allocate for one row, or,
@@ -3231,6 +3238,13 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        let zero_width = format!(
+            "FixedSizeList(1048576 x Struct({}))",
+            (0..254)
+                .map(|i| format!("\"f{i}\": Struct()"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         for type_name in [
             "FixedSizeList(2147483647 x Int64)",
             "FixedSizeList(70000 x FixedSizeList(70000 x Null))",
@@ -3240,6 +3254,8 @@ mod tests {
             "Struct(\"a\": FixedSizeBinary(1000000), \"b\": FixedSizeBinary(1000000))",
             wide.as_str(),
             "FixedSizeList(2147483647 x Struct())",
+            zero_width.as_str(),
+            "FixedSizeList(4096 x Struct(\"a\": Struct(), \"b\": FixedSizeBinary(0), \"c\": Struct(), \"d\": Struct(), \"e\": Struct(), \"f\": Struct(), \"g\": Struct(), \"h\": Struct(), \"i\": Struct(), \"j\": Struct(), \"k\": Struct(), \"l\": Struct(), \"m\": Struct(), \"n\": Struct(), \"o\": Struct(), \"p\": Struct()))",
             "FixedSizeList(2147483647 x FixedSizeBinary(0))",
             "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Struct()))",
             "FixedSizeList(1 x List(FixedSizeBinary(2147483647)))",
@@ -3267,7 +3283,7 @@ mod tests {
     #[test]
     fn test_empty_rows_of_a_fixed_size_column_cannot_allocate_without_bound() {
         let empty = vec![serde_json::json!({}); 4000];
-        for type_name in ["FixedSizeList(131072 x Int64)", "FixedSizeBinary(1048576)"] {
+        for type_name in ["FixedSizeList(32768 x Int64)", "FixedSizeBinary(1048576)"] {
             let err = decode_rows(type_name, &empty).expect_err("too large for its body");
             assert!(
                 err.to_string().contains("fixed-size columns"),
