@@ -1231,18 +1231,38 @@ fn json_data_array_to_batches(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let reader = arrow_json::ReaderBuilder::new(Arc::clone(schema))
+    let arrow_error = |e: arrow::error::ArrowError| QueryError::ArrowError {
+        message: e.to_string(),
+    };
+    let wire_fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let wire = wire_type(field.data_type().clone());
+            field.as_ref().clone().with_data_type(wire)
+        })
+        .collect();
+    let wire_schema = Arc::new(Schema::new(wire_fields));
+
+    let reader = arrow_json::ReaderBuilder::new(Arc::clone(&wire_schema))
         .build(std::io::Cursor::new(ndjson.as_bytes()))
-        .map_err(|e| QueryError::ArrowError {
-            message: e.to_string(),
-        })?;
+        .map_err(arrow_error)?;
 
     let mut batches = Vec::new();
     for batch_result in reader {
-        let batch = batch_result.map_err(|e| QueryError::ArrowError {
-            message: e.to_string(),
-        })?;
-        batches.push(batch);
+        let batch = batch_result.map_err(arrow_error)?;
+        if wire_schema.fields() == schema.fields() {
+            batches.push(batch);
+            continue;
+        }
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(arrow_error)?;
+        batches.push(RecordBatch::try_new(Arc::clone(schema), columns).map_err(arrow_error)?);
     }
     Ok(batches)
 }
@@ -1252,6 +1272,9 @@ fn json_data_array_to_batches(
 /// The server serializes types via `DataType::to_string()`, so we match
 /// on the resulting strings. Unknown types fall back to `Utf8`.
 fn parse_type_name(type_name: &str) -> DataType {
+    if let Ok(data_type) = type_name.parse::<DataType>() {
+        return data_type;
+    }
     match type_name {
         "Null" => DataType::Null,
         "Boolean" => DataType::Boolean,
@@ -1365,12 +1388,63 @@ fn parse_fixed_size_binary(s: &str) -> Option<DataType> {
     Some(DataType::FixedSizeBinary(inner.parse().ok()?))
 }
 
+/// The type a result column is returned as: `data_type`, except that a value the
+/// runtime's arrow-json writer sends as text that arrow-json cannot read back (a
+/// duration, an interval) is `Utf8`, and a dictionary is its value type. A list, struct
+/// or map keeps its shape around such a value. A type arrow-json cannot read at all is
+/// `Utf8`.
+fn json_decodable(data_type: DataType) -> DataType {
+    let decodable = map_data_type(data_type, &|data_type| match data_type {
+        DataType::Duration(_) | DataType::Interval(_) => DataType::Utf8,
+        DataType::Dictionary(_, values) => json_decodable(*values),
+        other => other,
+    });
+    let probe = Schema::new(vec![Field::new("c", wire_type(decodable.clone()), true)]);
+    match arrow_json::ReaderBuilder::new(Arc::new(probe)).build_decoder() {
+        Ok(_) => decodable,
+        Err(_) => DataType::Utf8,
+    }
+}
+
+/// The type a column is read from JSON as. Without `chrono-tz` arrow-json rejects a
+/// named time zone such as `UTC`, so those timestamps are read at `+00:00`: the text
+/// carries its own offset, and the instant is the same in either zone.
+fn wire_type(data_type: DataType) -> DataType {
+    map_data_type(data_type, &|data_type| match data_type {
+        DataType::Timestamp(unit, Some(zone))
+            if zone.parse::<arrow::array::timezone::Tz>().is_err() =>
+        {
+            DataType::Timestamp(unit, Some("+00:00".into()))
+        }
+        other => other,
+    })
+}
+
+/// Applies `leaf` to `data_type`, and to the types nested in a list, struct or map.
+fn map_data_type(data_type: DataType, leaf: &dyn Fn(DataType) -> DataType) -> DataType {
+    let field = |field: &Arc<Field>| {
+        let inner = map_data_type(field.data_type().clone(), leaf);
+        Arc::new(field.as_ref().clone().with_data_type(inner))
+    };
+    match data_type {
+        DataType::List(item) => DataType::List(field(&item)),
+        DataType::LargeList(item) => DataType::LargeList(field(&item)),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(field(&item), size),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        DataType::Map(entries, sorted) => DataType::Map(field(&entries), sorted),
+        other => leaf(other),
+    }
+}
+
 /// Build an Arrow [`Schema`] from a [`ManifestSchema`].
 fn schema_from_manifest(manifest_schema: &ManifestSchema) -> SchemaRef {
     let fields: Vec<Field> = manifest_schema
         .columns
         .iter()
-        .map(|col| Field::new(&col.name, parse_type_name(&col.type_name), col.nullable))
+        .map(|col| {
+            let data_type = json_decodable(parse_type_name(&col.type_name));
+            Field::new(&col.name, data_type, col.nullable)
+        })
         .collect();
     Arc::new(Schema::new(fields))
 }
@@ -1653,6 +1727,13 @@ impl QueryJob {
     ///
     /// This method fetches all result chunks and returns them as a vector of `RecordBatch`.
     ///
+    /// # Column types
+    ///
+    /// A column has the Arrow type the runtime reports for it, so a timestamp, time,
+    /// list, struct or map column is one here too. A duration or an interval is the
+    /// text the runtime sends for it (`PT1800S`, `1 days`) in a `Utf8` column, and a
+    /// dictionary column is its value type.
+    ///
     /// # Errors
     ///
     /// Returns [`QueryError::NotReady`] while the query is pending or running, so a
@@ -1798,6 +1879,7 @@ impl std::fmt::Debug for QueryJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, ArrayRef};
     use arrow::datatypes::{IntervalUnit, TimeUnit};
     use futures::StreamExt;
 
@@ -2761,5 +2843,209 @@ mod tests {
             }
             other => panic!("expected HttpRequestFailed, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Result types as the runtime names them
+    // (https://docs.rs/arrow-schema/latest/arrow_schema/enum.DataType.html#impl-Display-for-DataType)
+    // -----------------------------------------------------------------------
+    fn decode(type_name: &str, value: serde_json::Value) -> Result<ArrayRef, QueryError> {
+        let schema = schema_from_manifest(&manifest(vec![col("c", type_name, true, 0)]));
+        let mut row = serde_json::Map::new();
+        row.insert("c".to_string(), value);
+        let rows = [serde_json::Value::Object(row)];
+        let batches = json_data_array_to_batches(Some(&rows), &schema)?;
+        assert_eq!(batches.len(), 1, "{type_name}");
+        assert_eq!(batches[0].num_rows(), 1, "{type_name}");
+        Ok(Arc::clone(batches[0].column(0)))
+    }
+
+    fn epoch_value(column: &ArrayRef) -> i64 {
+        let values = arrow::compute::cast(column, &DataType::Int64).expect("cast to Int64");
+        values
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("Int64Array")
+            .value(0)
+    }
+
+    #[test]
+    fn test_timestamp_columns_are_timestamps_not_text() {
+        let utc = Some("UTC".into());
+        let offset = Some("+05:30".into());
+        let named = Some("America/New_York".into());
+        for (type_name, text, expected_type, expected_value) in [
+            (
+                "Timestamp(ns)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                1_705_298_400_000_000_000_i64,
+            ),
+            (
+                "Timestamp(µs)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                1_705_298_400_000_000,
+            ),
+            (
+                "Timestamp(ms)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                1_705_298_400_000,
+            ),
+            (
+                "Timestamp(s)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Second, None),
+                1_705_298_400,
+            ),
+            (
+                "Timestamp(ns, \"UTC\")",
+                "2024-01-15T06:00:00Z",
+                DataType::Timestamp(TimeUnit::Nanosecond, utc),
+                1_705_298_400_000_000_000,
+            ),
+            (
+                "Timestamp(ns, \"+05:30\")",
+                "2024-01-15T06:00:00+05:30",
+                DataType::Timestamp(TimeUnit::Nanosecond, offset),
+                1_705_278_600_000_000_000,
+            ),
+            (
+                "Timestamp(ns, \"America/New_York\")",
+                "2024-01-15T06:00:00-05:00",
+                DataType::Timestamp(TimeUnit::Nanosecond, named),
+                1_705_316_400_000_000_000,
+            ),
+        ] {
+            let column = decode(type_name, serde_json::json!(text))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &expected_type, "{type_name}");
+            assert_eq!(epoch_value(&column), expected_value, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_time_columns_are_times_not_text() {
+        for (type_name, expected_type, expected_value) in [
+            ("Time32(s)", DataType::Time32(TimeUnit::Second), 21_600_i64),
+            (
+                "Time32(ms)",
+                DataType::Time32(TimeUnit::Millisecond),
+                21_600_000,
+            ),
+            (
+                "Time64(µs)",
+                DataType::Time64(TimeUnit::Microsecond),
+                21_600_000_000,
+            ),
+            (
+                "Time64(ns)",
+                DataType::Time64(TimeUnit::Nanosecond),
+                21_600_000_000_000,
+            ),
+        ] {
+            let column = decode(type_name, serde_json::json!("06:00:00"))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &expected_type, "{type_name}");
+            assert_eq!(epoch_value(&column), expected_value, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_nested_columns_decode() {
+        for (type_name, value) in [
+            ("List(Int64)", serde_json::json!([1, 2])),
+            ("LargeList(Int64)", serde_json::json!([1, 2])),
+            ("FixedSizeList(2 x Int64)", serde_json::json!([1, 2])),
+            (
+                "List(Timestamp(ns))",
+                serde_json::json!(["2024-01-15T06:00:00"]),
+            ),
+            (
+                "Struct(\"a\": Int64, \"t\": Timestamp(ns))",
+                serde_json::json!({"a": 1, "t": "2024-01-15T06:00:00"}),
+            ),
+            (
+                "Map(\"entries\": non-null Struct(\"key\": non-null Utf8, \"value\": Int64), unsorted)",
+                serde_json::json!({"a": 1}),
+            ),
+            (
+                "List(Timestamp(ns, \"UTC\"))",
+                serde_json::json!(["2024-01-15T06:00:00Z"]),
+            ),
+        ] {
+            let column = decode(type_name, value)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(
+                column.data_type().to_string(),
+                type_name,
+                "the column has the type the runtime named"
+            );
+        }
+    }
+
+    #[test]
+    fn test_list_of_timestamps_holds_the_instant() {
+        let column = decode(
+            "List(Timestamp(ns, \"UTC\"))",
+            serde_json::json!(["2024-01-15T06:00:00Z"]),
+        )
+        .expect("decode");
+        let list = column
+            .as_any()
+            .downcast_ref::<arrow::array::ListArray>()
+            .expect("ListArray");
+        assert_eq!(epoch_value(&list.value(0)), 1_705_298_400_000_000_000);
+    }
+
+    #[test]
+    fn test_durations_and_intervals_are_the_text_the_runtime_sends() {
+        for (type_name, text) in [
+            ("Duration(ms)", "PT1800S"),
+            ("Interval(MonthDayNano)", "1 days"),
+            ("Interval(YearMonth)", "1 years 2 mons"),
+            ("Interval(DayTime)", "1 days 2.000 secs"),
+        ] {
+            let column = decode(type_name, serde_json::json!(text))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &DataType::Utf8, "{type_name}");
+            let values = column
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("StringArray");
+            assert_eq!(values.value(0), text, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_a_duration_inside_a_list_or_struct_keeps_the_column_readable() {
+        for (type_name, value, expected) in [
+            (
+                "List(Duration(ms))",
+                serde_json::json!(["PT1800S"]),
+                "List(Utf8)",
+            ),
+            (
+                "Struct(\"d\": Duration(ms))",
+                serde_json::json!({"d": "PT1800S"}),
+                "Struct(\"d\": Utf8)",
+            ),
+            (
+                "List(Interval(MonthDayNano))",
+                serde_json::json!(["1 days"]),
+                "List(Utf8)",
+            ),
+        ] {
+            let column = decode(type_name, value)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type().to_string(), expected, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_a_dictionary_column_is_its_value_type() {
+        let column = decode("Dictionary(Int32, Utf8)", serde_json::json!("a")).expect("decode");
+        assert_eq!(column.data_type(), &DataType::Utf8);
     }
 }

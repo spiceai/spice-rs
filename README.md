@@ -182,6 +182,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
+`results()` returns each column with the Arrow type the runtime reports for it, including timestamp, time, list, struct and map columns. A duration or an interval column holds the text the runtime sends for it (`PT1800S`, `1 days`) as `Utf8`.
+
 Async queries also accept positional bindings (`$1`, `$2`, ...) and submit options. Use `query_with_bindings` for the common parameterized case, or `query_with_options` to also set an execution `timeout_seconds` or a `maximum_size` cap on the materialized result.
 
 ```rust,no_run
