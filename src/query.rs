@@ -1230,6 +1230,7 @@ fn json_data_array_to_batches(
         .map(serde_json::Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
+    check_fixed_bytes(schema, rows.len(), ndjson.len())?;
 
     let arrow_error = |e: arrow::error::ArrowError| QueryError::ArrowError {
         message: e.to_string(),
@@ -1271,49 +1272,121 @@ fn json_data_array_to_batches(
 /// below recurse once per level, and the name comes from the response.
 const MAX_TYPE_NESTING: usize = 32;
 
-/// The most values one row of a fixed-size type may hold. Arrow allocates a fixed-size
-/// column by its declared size, even for a null row, and the size comes from the
-/// response.
-const MAX_FIXED_SIZE: u64 = 1 << 20;
+/// The most opening parentheses a type name may hold, quoted or not, so that the depth
+/// stays bounded even if a quoted name is read differently here than by Arrow.
+const MAX_TYPE_PARENTHESES: usize = 256;
 
-fn nesting_depth(type_name: &str) -> usize {
+/// The most bytes one value of a fixed-size type may take. Arrow allocates a fixed-size
+/// column by its declared size, even for a null, and the size comes from the response.
+const MAX_FIXED_VALUE_BYTES: u64 = 1 << 20;
+
+/// What a chunk's fixed-size columns may allocate beyond what its body accounts for.
+const FIXED_BYTES_ALLOWANCE: u64 = 256 << 20;
+
+/// Whether `type_name` nests no deeper than [`MAX_TYPE_NESTING`]. A parenthesis inside
+/// a quoted field name or time zone is not nesting.
+fn is_nesting_bounded(type_name: &str) -> bool {
     let mut depth = 0_usize;
-    let mut deepest = 0_usize;
-    for byte in type_name.bytes() {
-        match byte {
-            b'(' => {
-                depth += 1;
-                deepest = deepest.max(depth);
+    let mut opened = 0_usize;
+    let mut quote = None;
+    let mut chars = type_name.chars();
+    while let Some(c) = chars.next() {
+        if c == '(' {
+            opened += 1;
+            if opened > MAX_TYPE_PARENTHESES {
+                return false;
             }
-            b')' => depth = depth.saturating_sub(1),
-            _ => {}
+        }
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => {
+                    depth += 1;
+                    if depth > MAX_TYPE_NESTING {
+                        return false;
+                    }
+                }
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
         }
     }
-    deepest
+    true
 }
 
-/// The largest number of values one row of `data_type` holds through its fixed-size
-/// lists and binaries.
-fn fixed_size(data_type: &DataType) -> u64 {
-    let width = |size: i32| u64::try_from(size).unwrap_or(u64::MAX);
+/// The bytes Arrow allocates for one value of `data_type`, null or not.
+fn value_bytes(data_type: &DataType) -> u64 {
+    let size = |size: i32| u64::try_from(size).unwrap_or(u64::MAX);
     match data_type {
-        DataType::FixedSizeBinary(size) => width(*size),
-        DataType::FixedSizeList(item, size) => {
-            width(*size).saturating_mul(fixed_size(item.data_type()).max(1))
+        DataType::FixedSizeBinary(width) => size(*width),
+        DataType::FixedSizeList(item, len) => {
+            size(*len).saturating_mul(value_bytes(item.data_type()))
         }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| value_bytes(field.data_type()))
+            .fold(0, u64::saturating_add),
+        DataType::Dictionary(_, values) => value_bytes(values),
+        DataType::RunEndEncoded(_, values) => value_bytes(values.data_type()),
+        other => other.primitive_width().map_or(16, |width| width as u64),
+    }
+}
+
+/// The bytes the fixed-size lists and binaries of `data_type` allocate for one row, or,
+/// with `in_lists`, for one row or one element of a list or map.
+fn fixed_bytes(data_type: &DataType, in_lists: bool) -> u64 {
+    match data_type {
+        DataType::FixedSizeBinary(_) | DataType::FixedSizeList(_, _) => value_bytes(data_type),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_bytes(field.data_type(), in_lists))
+            .fold(0, u64::saturating_add),
         DataType::List(item)
         | DataType::LargeList(item)
         | DataType::ListView(item)
         | DataType::LargeListView(item)
-        | DataType::Map(item, _) => fixed_size(item.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .map(|field| fixed_size(field.data_type()))
-            .fold(0, u64::saturating_add),
-        DataType::Dictionary(_, values) => fixed_size(values),
-        DataType::RunEndEncoded(_, values) => fixed_size(values.data_type()),
+        | DataType::Map(item, _)
+            if in_lists =>
+        {
+            fixed_bytes(item.data_type(), true)
+        }
+        DataType::Dictionary(_, values) => fixed_bytes(values, in_lists),
+        DataType::RunEndEncoded(_, values) => fixed_bytes(values.data_type(), in_lists),
         _ => 0,
     }
+}
+
+/// Refuses a chunk whose fixed-size columns would allocate far more than its body
+/// accounts for: a null or missing value takes a few bytes of the body and the declared
+/// size in memory.
+fn check_fixed_bytes(schema: &Schema, rows: usize, body_len: usize) -> Result<(), QueryError> {
+    let per = |in_lists: bool| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| fixed_bytes(field.data_type(), in_lists))
+            .fold(0, u64::saturating_add)
+    };
+    let (per_row, per_value) = (per(false), per(true));
+    let body_len = body_len as u64;
+    // A list element takes at least four bytes of the body (`null`).
+    let needed = (rows as u64)
+        .saturating_mul(per_row)
+        .saturating_add((body_len / 4).saturating_mul(per_value.saturating_sub(per_row)));
+    if needed > FIXED_BYTES_ALLOWANCE.saturating_add(body_len.saturating_mul(16)) {
+        return Err(QueryError::ArrowError {
+            message: format!(
+                "the result's fixed-size columns need about {needed} bytes for {rows} rows, \
+                 far more than the {body_len} bytes received"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Parse a type name string (from the manifest) into an Arrow `DataType`.
@@ -1321,7 +1394,7 @@ fn fixed_size(data_type: &DataType) -> u64 {
 /// The server serializes types via `DataType::to_string()`, so we match
 /// on the resulting strings. Unknown types fall back to `Utf8`.
 fn parse_type_name(type_name: &str) -> DataType {
-    if nesting_depth(type_name) > MAX_TYPE_NESTING {
+    if !is_nesting_bounded(type_name) {
         tracing::warn!("Arrow type name is nested too deeply to read, defaulting to Utf8");
         return DataType::Utf8;
     }
@@ -1447,7 +1520,7 @@ fn parse_fixed_size_binary(s: &str) -> Option<DataType> {
 /// or map keeps its shape around such a value. A type arrow-json cannot read at all is
 /// `Utf8`.
 fn json_decodable(data_type: DataType) -> DataType {
-    if fixed_size(&data_type) > MAX_FIXED_SIZE {
+    if fixed_bytes(&data_type, true) > MAX_FIXED_VALUE_BYTES {
         tracing::warn!("Arrow type {data_type} is too large to read, defaulting to Utf8");
         return DataType::Utf8;
     }
@@ -3124,14 +3197,42 @@ mod tests {
     }
 
     #[test]
+    fn test_a_parenthesis_in_a_quoted_name_does_not_hide_nesting() {
+        let nested = format!(
+            "{}Int64{}",
+            "Struct(\")\": ".repeat(20_000),
+            ")".repeat(20_000)
+        );
+        assert_eq!(parse_type_name(&nested), DataType::Utf8);
+        let escaped = format!(
+            "{}Int64{}",
+            "Struct(\"\\\")\": ".repeat(20_000),
+            ")".repeat(20_000)
+        );
+        assert_eq!(parse_type_name(&escaped), DataType::Utf8);
+        assert_eq!(
+            parse_type_name("Struct(\"a)\": Int64)").to_string(),
+            "Struct(\"a)\": Int64)"
+        );
+    }
+
+    #[test]
     fn test_a_fixed_size_type_too_large_to_allocate_is_utf8() {
+        let wide = format!(
+            "FixedSizeList(1048576 x Struct({}))",
+            (0..1000)
+                .map(|i| format!("\"f{i}\": Int64"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         for type_name in [
             "FixedSizeList(2147483647 x Int64)",
             "FixedSizeList(70000 x FixedSizeList(70000 x Null))",
-            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Null))",
+            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Int8))",
             "List(FixedSizeBinary(500000000))",
             "FixedSizeBinary(2147483647)",
             "Struct(\"a\": FixedSizeBinary(1000000), \"b\": FixedSizeBinary(1000000))",
+            wide.as_str(),
         ] {
             let column = decode(type_name, serde_json::Value::Null)
                 .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
@@ -3142,6 +3243,47 @@ mod tests {
         assert_eq!(
             column.data_type().to_string(),
             "FixedSizeList(1536 x Float32)"
+        );
+    }
+
+    fn decode_rows(type_name: &str, rows: &[serde_json::Value]) -> Result<usize, QueryError> {
+        let schema = schema_from_manifest(&manifest(vec![col("c", type_name, true, 0)]));
+        let batches = json_data_array_to_batches(Some(rows), &schema)?;
+        Ok(batches.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    #[test]
+    fn test_empty_rows_of_a_fixed_size_column_cannot_allocate_without_bound() {
+        let empty = vec![serde_json::json!({}); 4000];
+        for type_name in ["FixedSizeList(131072 x Int64)", "FixedSizeBinary(1048576)"] {
+            let err = decode_rows(type_name, &empty).expect_err("too large for its body");
+            assert!(
+                err.to_string().contains("fixed-size columns"),
+                "{type_name}: {err}"
+            );
+        }
+        let nulls = serde_json::json!({ "c": vec![serde_json::Value::Null; 4000] });
+        let err = decode_rows("List(FixedSizeBinary(1048576))", &[nulls])
+            .expect_err("too large for its body");
+        assert!(err.to_string().contains("fixed-size columns"), "{err}");
+    }
+
+    #[test]
+    fn test_fixed_size_columns_with_values_decode() {
+        let vector = serde_json::json!({ "c": vec![0.5_f32; 1536] });
+        assert_eq!(
+            decode_rows("FixedSizeList(1536 x Float32)", &vec![vector; 200]).expect("decode"),
+            200
+        );
+        let empty = vec![serde_json::json!({}); 4000];
+        assert_eq!(
+            decode_rows("FixedSizeList(1536 x Float32)", &empty).expect("decode"),
+            4000
+        );
+        let ids = serde_json::json!({ "c": [[1, 2, 3], [4, 5, 6]] });
+        assert_eq!(
+            decode_rows("List(FixedSizeList(3 x Int64))", &vec![ids; 1000]).expect("decode"),
+            1000
         );
     }
 
