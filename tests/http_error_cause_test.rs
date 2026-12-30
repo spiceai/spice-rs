@@ -137,3 +137,24 @@ async fn test_a_200_that_is_not_json_reports_what_is_wrong_with_it() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_a_long_value_in_the_response_is_cut_in_the_error() {
+    let body = format!(r#""{}""#, "x".repeat(100_000));
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let client = client_for(&server.uri()).await;
+    let error = client
+        .active_queries()
+        .await
+        .expect_err("not the expected JSON")
+        .to_string();
+
+    assert!(error.len() < 1_000, "got {} bytes", error.len());
+    assert!(error.contains("invalid type"), "got {error:?}");
+}

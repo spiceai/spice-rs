@@ -454,6 +454,8 @@ impl Stream for QueryResultStream {
     }
 }
 
+const MAX_CAUSE_CHARS: usize = 500;
+
 /// `reqwest::Error` leaves its cause out of `Display`, so the message is joined with its sources.
 pub(crate) fn describe(error: &reqwest::Error) -> String {
     let mut message = error.to_string();
@@ -462,7 +464,12 @@ pub(crate) fn describe(error: &reqwest::Error) -> String {
         let cause_message = cause.to_string();
         if !message.contains(&cause_message) {
             message.push_str(": ");
-            message.push_str(&cause_message);
+            if cause_message.chars().count() > MAX_CAUSE_CHARS {
+                message.extend(cause_message.chars().take(MAX_CAUSE_CHARS));
+                message.push_str("...");
+            } else {
+                message.push_str(&cause_message);
+            }
         }
         source = cause.source();
     }
