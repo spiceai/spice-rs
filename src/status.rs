@@ -145,7 +145,7 @@ impl QueryHttpClient {
             .await
             .map_err(|e| StatusError::HttpError {
                 url: url.clone(),
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -173,7 +173,7 @@ impl QueryHttpClient {
             .await
             .map_err(|e| StatusError::HttpError {
                 url: url.clone(),
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {

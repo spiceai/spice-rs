@@ -574,6 +574,33 @@ impl QueryHttpClient {
         }
     }
 
+    /// Why a request could not be sent. `reqwest` reports a header value HTTP cannot
+    /// carry only as a builder error, so the setting at fault is named, without its value.
+    pub(crate) fn send_error(&self, error: &reqwest::Error) -> String {
+        let unsendable = |value: &Option<String>| {
+            value
+                .as_ref()
+                .is_some_and(|value| reqwest::header::HeaderValue::try_from(value).is_err())
+        };
+        let setting = if !error.is_builder() {
+            None
+        } else if unsendable(&self.api_key) {
+            Some("the API key")
+        } else if unsendable(&self.cache_control) {
+            Some("the cache_control value")
+        } else {
+            None
+        };
+        match setting {
+            Some(setting) => format!(
+                "{setting} cannot be sent in an HTTP header: it holds a line break, another \
+                 control character or a character outside ASCII. Check for white space around \
+                 it, such as a trailing line break"
+            ),
+            None => describe(error),
+        }
+    }
+
     /// Build a runtime URL whose path is `segments`, with every segment encoded.
     ///
     /// Formatting a caller-supplied id into a path string lets that id choose the
@@ -631,7 +658,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -659,7 +686,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -687,7 +714,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -733,7 +760,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -779,7 +806,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -817,7 +844,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -850,7 +877,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| ActiveQueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -908,7 +935,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| ActiveQueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -968,7 +995,7 @@ impl QueryHttpClient {
             .await
             .map_err(|e| DatasetError::HttpError {
                 dataset_name: dataset_name.to_string(),
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
@@ -1015,7 +1042,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| SearchError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1059,7 +1086,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| NsqlError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1119,7 +1146,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| NsqlError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         let status_code = response.status().as_u16();
@@ -1172,7 +1199,7 @@ impl QueryHttpClient {
             .send()
             .await
             .map_err(|e| QueryError::HttpError {
-                message: describe(&e),
+                message: self.send_error(&e),
             })?;
 
         match response.status().as_u16() {
