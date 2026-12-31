@@ -2521,6 +2521,7 @@ mod tests {
             .and(body_json(json!({
                 "query": "top 5 customers by revenue",
                 "datasets": ["sales"],
+                "sample_data_enabled": false,
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "row_count": 2,
