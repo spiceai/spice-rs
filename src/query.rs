@@ -1230,21 +1230,176 @@ fn json_data_array_to_batches(
         .map(serde_json::Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
+    check_fixed_bytes(schema, rows.len(), ndjson.len())?;
 
-    let reader = arrow_json::ReaderBuilder::new(Arc::clone(schema))
+    let arrow_error = |e: arrow::error::ArrowError| QueryError::ArrowError {
+        message: e.to_string(),
+    };
+    let wire_fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            let wire = wire_type(field.data_type().clone());
+            field.as_ref().clone().with_data_type(wire)
+        })
+        .collect();
+    let wire_schema = Arc::new(Schema::new(wire_fields));
+
+    let reader = arrow_json::ReaderBuilder::new(Arc::clone(&wire_schema))
         .build(std::io::Cursor::new(ndjson.as_bytes()))
-        .map_err(|e| QueryError::ArrowError {
-            message: e.to_string(),
-        })?;
+        .map_err(arrow_error)?;
 
     let mut batches = Vec::new();
     for batch_result in reader {
-        let batch = batch_result.map_err(|e| QueryError::ArrowError {
-            message: e.to_string(),
-        })?;
-        batches.push(batch);
+        let batch = batch_result.map_err(arrow_error)?;
+        if wire_schema.fields() == schema.fields() {
+            batches.push(batch);
+            continue;
+        }
+        let columns = batch
+            .columns()
+            .iter()
+            .zip(schema.fields())
+            .map(|(column, field)| arrow::compute::cast(column, field.data_type()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(arrow_error)?;
+        batches.push(RecordBatch::try_new(Arc::clone(schema), columns).map_err(arrow_error)?);
     }
     Ok(batches)
+}
+
+/// The deepest nesting of a type name that is read. Arrow's parser and the functions
+/// below recurse once per level, and the name comes from the response.
+const MAX_TYPE_NESTING: usize = 32;
+
+/// The most opening parentheses a type name may hold, quoted or not, so that the depth
+/// stays bounded even if a quoted name is read differently here than by Arrow.
+const MAX_TYPE_PARENTHESES: usize = 256;
+
+/// The most bytes one value of a fixed-size type may take. Arrow allocates a fixed-size
+/// column by its declared size, even for a null, and the size comes from the response.
+const MAX_FIXED_VALUE_BYTES: u64 = 1 << 20;
+
+/// What a chunk's fixed-size columns may allocate beyond what its body accounts for.
+const FIXED_BYTES_ALLOWANCE: u64 = 256 << 20;
+
+/// Whether `type_name` nests no deeper than [`MAX_TYPE_NESTING`]. A parenthesis inside
+/// a quoted field name or time zone is not nesting.
+fn is_nesting_bounded(type_name: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut opened = 0_usize;
+    let mut quote = None;
+    let mut chars = type_name.chars();
+    while let Some(c) = chars.next() {
+        if c == '(' {
+            opened += 1;
+            if opened > MAX_TYPE_PARENTHESES {
+                return false;
+            }
+        }
+        match quote {
+            Some(_) if c == '\\' => {
+                chars.next();
+            }
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' => {
+                    depth += 1;
+                    if depth > MAX_TYPE_NESTING {
+                        return false;
+                    }
+                }
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+    }
+    true
+}
+
+/// The least one value is counted as, whatever its type. Reading a value takes working
+/// memory besides the value itself, and an empty struct or a zero-width binary still
+/// takes it.
+const MIN_VALUE_BYTES: u64 = 16;
+
+/// An upper estimate of the bytes Arrow allocates to read one value of `data_type`,
+/// null or not.
+fn value_bytes(data_type: &DataType) -> u64 {
+    let size = |size: i32| u64::try_from(size).unwrap_or(u64::MAX);
+    let bytes = match data_type {
+        DataType::FixedSizeBinary(width) => size(*width),
+        DataType::FixedSizeList(item, len) => {
+            size(*len).saturating_mul(value_bytes(item.data_type()))
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| value_bytes(field.data_type()))
+            .fold(MIN_VALUE_BYTES, u64::saturating_add),
+        DataType::Dictionary(_, values) => value_bytes(values),
+        DataType::RunEndEncoded(_, values) => value_bytes(values.data_type()),
+        other => other.primitive_width().map_or(0, |width| width as u64),
+    };
+    bytes.max(MIN_VALUE_BYTES)
+}
+
+/// The bytes the fixed-size lists and binaries of `data_type` allocate for one row, or,
+/// with `in_lists`, for one row or one element of a list or map.
+fn fixed_bytes(data_type: &DataType, in_lists: bool) -> u64 {
+    match data_type {
+        // With `in_lists`, also what the lists and maps inside each of its values hold.
+        DataType::FixedSizeList(item, len) if in_lists => {
+            let len = u64::try_from(*len).unwrap_or(u64::MAX);
+            value_bytes(data_type)
+                .saturating_add(len.saturating_mul(fixed_bytes(item.data_type(), true)))
+        }
+        DataType::FixedSizeBinary(_) | DataType::FixedSizeList(_, _) => value_bytes(data_type),
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| fixed_bytes(field.data_type(), in_lists))
+            .fold(0, u64::saturating_add),
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::Map(item, _)
+            if in_lists =>
+        {
+            fixed_bytes(item.data_type(), true)
+        }
+        DataType::Dictionary(_, values) => fixed_bytes(values, in_lists),
+        DataType::RunEndEncoded(_, values) => fixed_bytes(values.data_type(), in_lists),
+        _ => 0,
+    }
+}
+
+/// Refuses a chunk whose fixed-size columns would allocate far more than its body
+/// accounts for: a null or missing value takes a few bytes of the body and the declared
+/// size in memory.
+fn check_fixed_bytes(schema: &Schema, rows: usize, body_len: usize) -> Result<(), QueryError> {
+    let per = |in_lists: bool| {
+        schema
+            .fields()
+            .iter()
+            .map(|field| fixed_bytes(field.data_type(), in_lists))
+            .fold(0, u64::saturating_add)
+    };
+    let (per_row, per_value) = (per(false), per(true));
+    let body_len = body_len as u64;
+    // A list element takes at least four bytes of the body (`null`).
+    let needed = (rows as u64)
+        .saturating_mul(per_row)
+        .saturating_add((body_len / 4).saturating_mul(per_value.saturating_sub(per_row)));
+    if needed > FIXED_BYTES_ALLOWANCE.saturating_add(body_len.saturating_mul(16)) {
+        return Err(QueryError::ArrowError {
+            message: format!(
+                "the result's fixed-size columns need about {needed} bytes for {rows} rows, \
+                 far more than the {body_len} bytes received"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Parse a type name string (from the manifest) into an Arrow `DataType`.
@@ -1252,6 +1407,13 @@ fn json_data_array_to_batches(
 /// The server serializes types via `DataType::to_string()`, so we match
 /// on the resulting strings. Unknown types fall back to `Utf8`.
 fn parse_type_name(type_name: &str) -> DataType {
+    if !is_nesting_bounded(type_name) {
+        tracing::warn!("Arrow type name is nested too deeply to read, defaulting to Utf8");
+        return DataType::Utf8;
+    }
+    if let Ok(data_type) = type_name.parse::<DataType>() {
+        return data_type;
+    }
     match type_name {
         "Null" => DataType::Null,
         "Boolean" => DataType::Boolean,
@@ -1365,12 +1527,70 @@ fn parse_fixed_size_binary(s: &str) -> Option<DataType> {
     Some(DataType::FixedSizeBinary(inner.parse().ok()?))
 }
 
+/// The type a result column is returned as: `data_type`, except that a value the
+/// runtime's arrow-json writer sends as text that arrow-json cannot read back (a
+/// duration, an interval) is `Utf8`, and a dictionary is its value type. A list, struct
+/// or map keeps its shape around such a value. A type arrow-json cannot read at all is
+/// `Utf8`.
+fn json_decodable(data_type: DataType) -> DataType {
+    if fixed_bytes(&data_type, true) > MAX_FIXED_VALUE_BYTES {
+        tracing::warn!("Arrow type {data_type} is too large to read, defaulting to Utf8");
+        return DataType::Utf8;
+    }
+    let decodable = map_data_type(data_type, &|data_type| match data_type {
+        DataType::Duration(_) | DataType::Interval(_) => DataType::Utf8,
+        DataType::Dictionary(_, values) => json_decodable(*values),
+        DataType::RunEndEncoded(_, values) => json_decodable(values.data_type().clone()),
+        other => other,
+    });
+    let probe = Schema::new(vec![Field::new("c", wire_type(decodable.clone()), true)]);
+    match arrow_json::ReaderBuilder::new(Arc::new(probe)).build_decoder() {
+        Ok(_) => decodable,
+        Err(_) => DataType::Utf8,
+    }
+}
+
+/// The type a column is read from JSON as. Without `chrono-tz` arrow-json rejects a
+/// named time zone such as `UTC`, so those timestamps are read at `+00:00`: the text
+/// carries its own offset, and the instant is the same in either zone.
+fn wire_type(data_type: DataType) -> DataType {
+    map_data_type(data_type, &|data_type| match data_type {
+        DataType::Timestamp(unit, Some(zone))
+            if zone.parse::<arrow::array::timezone::Tz>().is_err() =>
+        {
+            DataType::Timestamp(unit, Some("+00:00".into()))
+        }
+        other => other,
+    })
+}
+
+/// Applies `leaf` to `data_type`, and to the types nested in a list, struct or map.
+fn map_data_type(data_type: DataType, leaf: &dyn Fn(DataType) -> DataType) -> DataType {
+    let field = |field: &Arc<Field>| {
+        let inner = map_data_type(field.data_type().clone(), leaf);
+        Arc::new(field.as_ref().clone().with_data_type(inner))
+    };
+    match data_type {
+        DataType::List(item) => DataType::List(field(&item)),
+        DataType::LargeList(item) => DataType::LargeList(field(&item)),
+        DataType::ListView(item) => DataType::ListView(field(&item)),
+        DataType::LargeListView(item) => DataType::LargeListView(field(&item)),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(field(&item), size),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        DataType::Map(entries, sorted) => DataType::Map(field(&entries), sorted),
+        other => leaf(other),
+    }
+}
+
 /// Build an Arrow [`Schema`] from a [`ManifestSchema`].
 fn schema_from_manifest(manifest_schema: &ManifestSchema) -> SchemaRef {
     let fields: Vec<Field> = manifest_schema
         .columns
         .iter()
-        .map(|col| Field::new(&col.name, parse_type_name(&col.type_name), col.nullable))
+        .map(|col| {
+            let data_type = json_decodable(parse_type_name(&col.type_name));
+            Field::new(&col.name, data_type, col.nullable)
+        })
         .collect();
     Arc::new(Schema::new(fields))
 }
@@ -1653,6 +1873,13 @@ impl QueryJob {
     ///
     /// This method fetches all result chunks and returns them as a vector of `RecordBatch`.
     ///
+    /// # Column types
+    ///
+    /// A column has the Arrow type the runtime reports for it, so a timestamp, time,
+    /// list, struct or map column is one here too. A duration or an interval is the
+    /// text the runtime sends for it (`PT1800S`, `1 days`) in a `Utf8` column, and a
+    /// dictionary column is its value type.
+    ///
     /// # Errors
     ///
     /// Returns [`QueryError::NotReady`] while the query is pending or running, so a
@@ -1798,6 +2025,7 @@ impl std::fmt::Debug for QueryJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, ArrayRef};
     use arrow::datatypes::{IntervalUnit, TimeUnit};
     use futures::StreamExt;
 
@@ -2761,5 +2989,339 @@ mod tests {
             }
             other => panic!("expected HttpRequestFailed, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Result types as the runtime names them
+    // (https://docs.rs/arrow-schema/latest/arrow_schema/enum.DataType.html#impl-Display-for-DataType)
+    // -----------------------------------------------------------------------
+    fn decode(type_name: &str, value: serde_json::Value) -> Result<ArrayRef, QueryError> {
+        let schema = schema_from_manifest(&manifest(vec![col("c", type_name, true, 0)]));
+        let mut row = serde_json::Map::new();
+        row.insert("c".to_string(), value);
+        let rows = [serde_json::Value::Object(row)];
+        let batches = json_data_array_to_batches(Some(&rows), &schema)?;
+        assert_eq!(batches.len(), 1, "{type_name}");
+        assert_eq!(batches[0].num_rows(), 1, "{type_name}");
+        Ok(Arc::clone(batches[0].column(0)))
+    }
+
+    fn epoch_value(column: &ArrayRef) -> i64 {
+        let values = arrow::compute::cast(column, &DataType::Int64).expect("cast to Int64");
+        values
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("Int64Array")
+            .value(0)
+    }
+
+    #[test]
+    fn test_timestamp_columns_are_timestamps_not_text() {
+        let utc = Some("UTC".into());
+        let offset = Some("+05:30".into());
+        let named = Some("America/New_York".into());
+        for (type_name, text, expected_type, expected_value) in [
+            (
+                "Timestamp(ns)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                1_705_298_400_000_000_000_i64,
+            ),
+            (
+                "Timestamp(µs)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                1_705_298_400_000_000,
+            ),
+            (
+                "Timestamp(ms)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                1_705_298_400_000,
+            ),
+            (
+                "Timestamp(s)",
+                "2024-01-15T06:00:00",
+                DataType::Timestamp(TimeUnit::Second, None),
+                1_705_298_400,
+            ),
+            (
+                "Timestamp(ns, \"UTC\")",
+                "2024-01-15T06:00:00Z",
+                DataType::Timestamp(TimeUnit::Nanosecond, utc),
+                1_705_298_400_000_000_000,
+            ),
+            (
+                "Timestamp(ns, \"+05:30\")",
+                "2024-01-15T06:00:00+05:30",
+                DataType::Timestamp(TimeUnit::Nanosecond, offset),
+                1_705_278_600_000_000_000,
+            ),
+            (
+                "Timestamp(ns, \"America/New_York\")",
+                "2024-01-15T06:00:00-05:00",
+                DataType::Timestamp(TimeUnit::Nanosecond, named),
+                1_705_316_400_000_000_000,
+            ),
+        ] {
+            let column = decode(type_name, serde_json::json!(text))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &expected_type, "{type_name}");
+            assert_eq!(epoch_value(&column), expected_value, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_time_columns_are_times_not_text() {
+        for (type_name, expected_type, expected_value) in [
+            ("Time32(s)", DataType::Time32(TimeUnit::Second), 21_600_i64),
+            (
+                "Time32(ms)",
+                DataType::Time32(TimeUnit::Millisecond),
+                21_600_000,
+            ),
+            (
+                "Time64(µs)",
+                DataType::Time64(TimeUnit::Microsecond),
+                21_600_000_000,
+            ),
+            (
+                "Time64(ns)",
+                DataType::Time64(TimeUnit::Nanosecond),
+                21_600_000_000_000,
+            ),
+        ] {
+            let column = decode(type_name, serde_json::json!("06:00:00"))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &expected_type, "{type_name}");
+            assert_eq!(epoch_value(&column), expected_value, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_nested_columns_decode() {
+        for (type_name, value) in [
+            ("List(Int64)", serde_json::json!([1, 2])),
+            ("LargeList(Int64)", serde_json::json!([1, 2])),
+            ("FixedSizeList(2 x Int64)", serde_json::json!([1, 2])),
+            (
+                "List(Timestamp(ns))",
+                serde_json::json!(["2024-01-15T06:00:00"]),
+            ),
+            (
+                "Struct(\"a\": Int64, \"t\": Timestamp(ns))",
+                serde_json::json!({"a": 1, "t": "2024-01-15T06:00:00"}),
+            ),
+            (
+                "Map(\"entries\": non-null Struct(\"key\": non-null Utf8, \"value\": Int64), unsorted)",
+                serde_json::json!({"a": 1}),
+            ),
+            (
+                "List(Timestamp(ns, \"UTC\"))",
+                serde_json::json!(["2024-01-15T06:00:00Z"]),
+            ),
+        ] {
+            let column = decode(type_name, value)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(
+                column.data_type().to_string(),
+                type_name,
+                "the column has the type the runtime named"
+            );
+        }
+    }
+
+    #[test]
+    fn test_list_of_timestamps_holds_the_instant() {
+        let column = decode(
+            "List(Timestamp(ns, \"UTC\"))",
+            serde_json::json!(["2024-01-15T06:00:00Z"]),
+        )
+        .expect("decode");
+        let list = column
+            .as_any()
+            .downcast_ref::<arrow::array::ListArray>()
+            .expect("ListArray");
+        assert_eq!(epoch_value(&list.value(0)), 1_705_298_400_000_000_000);
+    }
+
+    #[test]
+    fn test_durations_and_intervals_are_the_text_the_runtime_sends() {
+        for (type_name, text) in [
+            ("Duration(ms)", "PT1800S"),
+            ("Interval(MonthDayNano)", "1 days"),
+            ("Interval(YearMonth)", "1 years 2 mons"),
+            ("Interval(DayTime)", "1 days 2.000 secs"),
+        ] {
+            let column = decode(type_name, serde_json::json!(text))
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &DataType::Utf8, "{type_name}");
+            let values = column
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("StringArray");
+            assert_eq!(values.value(0), text, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_a_duration_inside_a_list_or_struct_keeps_the_column_readable() {
+        for (type_name, value, expected) in [
+            (
+                "List(Duration(ms))",
+                serde_json::json!(["PT1800S"]),
+                "List(Utf8)",
+            ),
+            (
+                "Struct(\"d\": Duration(ms))",
+                serde_json::json!({"d": "PT1800S"}),
+                "Struct(\"d\": Utf8)",
+            ),
+            (
+                "List(Interval(MonthDayNano))",
+                serde_json::json!(["1 days"]),
+                "List(Utf8)",
+            ),
+        ] {
+            let column = decode(type_name, value)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type().to_string(), expected, "{type_name}");
+        }
+    }
+
+    #[test]
+    fn test_a_dictionary_column_is_its_value_type() {
+        let column = decode("Dictionary(Int32, Utf8)", serde_json::json!("a")).expect("decode");
+        assert_eq!(column.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_a_type_name_nested_too_deeply_is_utf8() {
+        let nested = |depth: usize| format!("{}Int64{}", "List(".repeat(depth), ")".repeat(depth));
+        assert_eq!(parse_type_name(&nested(20_000)), DataType::Utf8);
+        assert_eq!(
+            parse_type_name(&nested(MAX_TYPE_NESTING + 1)),
+            DataType::Utf8
+        );
+        assert_eq!(
+            parse_type_name(&nested(MAX_TYPE_NESTING)).to_string(),
+            nested(MAX_TYPE_NESTING)
+        );
+    }
+
+    #[test]
+    fn test_a_parenthesis_in_a_quoted_name_does_not_hide_nesting() {
+        let nested = format!(
+            "{}Int64{}",
+            "Struct(\")\": ".repeat(20_000),
+            ")".repeat(20_000)
+        );
+        assert_eq!(parse_type_name(&nested), DataType::Utf8);
+        let escaped = format!(
+            "{}Int64{}",
+            "Struct(\"\\\")\": ".repeat(20_000),
+            ")".repeat(20_000)
+        );
+        assert_eq!(parse_type_name(&escaped), DataType::Utf8);
+        assert_eq!(
+            parse_type_name("Struct(\"a)\": Int64)").to_string(),
+            "Struct(\"a)\": Int64)"
+        );
+    }
+
+    #[test]
+    fn test_a_fixed_size_type_too_large_to_allocate_is_utf8() {
+        let wide = format!(
+            "FixedSizeList(1048576 x Struct({}))",
+            (0..1000)
+                .map(|i| format!("\"f{i}\": Int64"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let zero_width = format!(
+            "FixedSizeList(1048576 x Struct({}))",
+            (0..254)
+                .map(|i| format!("\"f{i}\": Struct()"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for type_name in [
+            "FixedSizeList(2147483647 x Int64)",
+            "FixedSizeList(70000 x FixedSizeList(70000 x Null))",
+            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Int8))",
+            "List(FixedSizeBinary(500000000))",
+            "FixedSizeBinary(2147483647)",
+            "Struct(\"a\": FixedSizeBinary(1000000), \"b\": FixedSizeBinary(1000000))",
+            wide.as_str(),
+            "FixedSizeList(2147483647 x Struct())",
+            zero_width.as_str(),
+            "FixedSizeList(4096 x Struct(\"a\": Struct(), \"b\": FixedSizeBinary(0), \"c\": Struct(), \"d\": Struct(), \"e\": Struct(), \"f\": Struct(), \"g\": Struct(), \"h\": Struct(), \"i\": Struct(), \"j\": Struct(), \"k\": Struct(), \"l\": Struct(), \"m\": Struct(), \"n\": Struct(), \"o\": Struct(), \"p\": Struct()))",
+            "FixedSizeList(2147483647 x FixedSizeBinary(0))",
+            "FixedSizeList(2147483647 x FixedSizeList(2147483647 x Struct()))",
+            "FixedSizeList(1 x List(FixedSizeBinary(2147483647)))",
+            "FixedSizeList(1 x List(FixedSizeList(2147483647 x Int64)))",
+            "FixedSizeList(1 x Map(\"entries\": non-null Struct(\"key\": non-null Utf8, \"value\": FixedSizeBinary(2147483647)), unsorted))",
+        ] {
+            let column = decode(type_name, serde_json::Value::Null)
+                .unwrap_or_else(|e| panic!("{type_name} should decode: {e}"));
+            assert_eq!(column.data_type(), &DataType::Utf8, "{type_name}");
+        }
+        let column =
+            decode("FixedSizeList(1536 x Float32)", serde_json::Value::Null).expect("decode");
+        assert_eq!(
+            column.data_type().to_string(),
+            "FixedSizeList(1536 x Float32)"
+        );
+    }
+
+    fn decode_rows(type_name: &str, rows: &[serde_json::Value]) -> Result<usize, QueryError> {
+        let schema = schema_from_manifest(&manifest(vec![col("c", type_name, true, 0)]));
+        let batches = json_data_array_to_batches(Some(rows), &schema)?;
+        Ok(batches.iter().map(RecordBatch::num_rows).sum())
+    }
+
+    #[test]
+    fn test_empty_rows_of_a_fixed_size_column_cannot_allocate_without_bound() {
+        let empty = vec![serde_json::json!({}); 4000];
+        for type_name in ["FixedSizeList(32768 x Int64)", "FixedSizeBinary(1048576)"] {
+            let err = decode_rows(type_name, &empty).expect_err("too large for its body");
+            assert!(
+                err.to_string().contains("fixed-size columns"),
+                "{type_name}: {err}"
+            );
+        }
+        let nulls = serde_json::json!({ "c": vec![serde_json::Value::Null; 4000] });
+        let err = decode_rows("List(FixedSizeBinary(1048576))", &[nulls])
+            .expect_err("too large for its body");
+        assert!(err.to_string().contains("fixed-size columns"), "{err}");
+    }
+
+    #[test]
+    fn test_fixed_size_columns_with_values_decode() {
+        let vector = serde_json::json!({ "c": vec![0.5_f32; 1536] });
+        assert_eq!(
+            decode_rows("FixedSizeList(1536 x Float32)", &vec![vector; 200]).expect("decode"),
+            200
+        );
+        let empty = vec![serde_json::json!({}); 4000];
+        assert_eq!(
+            decode_rows("FixedSizeList(1536 x Float32)", &empty).expect("decode"),
+            4000
+        );
+        let ids = serde_json::json!({ "c": [[1, 2, 3], [4, 5, 6]] });
+        assert_eq!(
+            decode_rows("List(FixedSizeList(3 x Int64))", &vec![ids; 1000]).expect("decode"),
+            1000
+        );
+    }
+
+    #[test]
+    fn test_a_run_end_encoded_duration_is_the_text_the_runtime_sends() {
+        let column = decode(
+            "RunEndEncoded(\"run_ends\": non-null Int32, \"values\": Duration(s))",
+            serde_json::json!("PT1S"),
+        )
+        .expect("decode");
+        assert_eq!(column.data_type(), &DataType::Utf8);
     }
 }
