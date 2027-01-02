@@ -1921,6 +1921,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_query_with_bindings_rejects_a_uint64_an_int64_cannot_hold() {
+        let client = test_client(Some("http://127.0.0.1:1"));
+        let err = client
+            .query_with_bindings("SELECT $1", QueryParameters::new().push(u64::MAX))
+            .await
+            .expect_err("the runtime would bind it as an approximate Float64");
+        assert!(matches!(err, QueryError::InvalidParameter { .. }), "{err}");
+    }
+
+    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "walks one job through submit, status, wait, results and cancel in order"
