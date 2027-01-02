@@ -132,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-`query_with_bindings` sends its bindings to `/v1/queries` as JSON scalars, which have no encoding for these types, so it rejects them with an error naming the type; bind them through `sql_with_bindings`.
+`query_with_bindings` sends its bindings to `/v1/queries` as JSON scalars, which have no encoding for these types, so it rejects them with an error naming the type; bind them through `sql_with_bindings`. It also rejects a `u64` above `i64::MAX`, which the runtime would bind as an approximate `Float64`.
 
 ### Connect to Spice.ai Cloud
 

@@ -88,7 +88,9 @@ impl QueryParameters {
     /// # Errors
     ///
     /// Returns [`QueryParameterError::UnsupportedJsonParameter`] if any parameter
-    /// cannot be represented as a JSON scalar (binary, array, or non-finite float).
+    /// cannot be represented as a JSON scalar (binary, array, or non-finite float),
+    /// or is an unsigned integer above `i64::MAX`, which the runtime would bind as
+    /// an approximate `Float64`.
     pub fn to_json_values(&self) -> Result<serde_json::Value, QueryParameterError> {
         let values = self
             .values
@@ -166,8 +168,9 @@ impl QueryParameter {
     ///
     /// Returns [`QueryParameterError::UnsupportedJsonParameter`] for parameters
     /// with no JSON scalar representation: binary ([`QueryParameter::Binary`],
-    /// [`QueryParameter::LargeBinary`]), arrays ([`QueryParameter::Array`]), and
-    /// non-finite floats (`NaN`/`Inf`).
+    /// [`QueryParameter::LargeBinary`]), arrays ([`QueryParameter::Array`]),
+    /// non-finite floats (`NaN`/`Inf`), and a [`QueryParameter::UInt64`] above
+    /// `i64::MAX`, which the runtime would bind as an approximate `Float64`.
     pub fn to_json_value(&self) -> Result<serde_json::Value, QueryParameterError> {
         use serde_json::Value;
 
@@ -180,7 +183,10 @@ impl QueryParameter {
             Self::UInt8(v) => (*v).map_or(Value::Null, Value::from),
             Self::UInt16(v) => (*v).map_or(Value::Null, Value::from),
             Self::UInt32(v) => (*v).map_or(Value::Null, Value::from),
-            Self::UInt64(v) => (*v).map_or(Value::Null, Value::from),
+            Self::UInt64(v) => match v {
+                Some(value) => Self::int64_json_number(*value)?,
+                None => Value::Null,
+            },
             Self::Float32(v) => match v {
                 Some(f) => Self::finite_json_number(f64::from(*f))?,
                 None => Value::Null,
@@ -211,6 +217,19 @@ impl QueryParameter {
         };
 
         Ok(value)
+    }
+
+    fn int64_json_number(value: u64) -> Result<serde_json::Value, QueryParameterError> {
+        i64::try_from(value)
+            .map(serde_json::Value::from)
+            .map_err(|_| QueryParameterError::UnsupportedJsonParameter {
+                message: format!(
+                    "unsigned integer parameter {value} is above {}, and the async /v1/queries \
+                     API binds such a value as an approximate Float64 that also matches nearby \
+                     integers; bind it with `sql_with_bindings`, which keeps it a UInt64",
+                    i64::MAX
+                ),
+            })
     }
 
     fn finite_json_number(value: f64) -> Result<serde_json::Value, QueryParameterError> {
@@ -836,6 +855,31 @@ mod tests {
             params.to_json_values(),
             Err(QueryParameterError::UnsupportedJsonParameter { .. })
         ));
+    }
+
+    #[test]
+    fn to_json_values_rejects_a_uint64_an_int64_cannot_hold() {
+        for value in [9_223_372_036_854_775_808_u64, u64::MAX] {
+            let Err(QueryParameterError::UnsupportedJsonParameter { message }) =
+                QueryParameters::new().push(value).to_json_values()
+            else {
+                panic!("{value} would be bound as an approximate Float64");
+            };
+            assert!(message.contains(&value.to_string()), "{message}");
+            assert!(message.contains("sql_with_bindings"), "{message}");
+        }
+    }
+
+    #[test]
+    fn to_json_values_encodes_a_uint64_an_int64_holds() {
+        let params = QueryParameters::new()
+            .push(0_u64)
+            .push(9_223_372_036_854_775_807_u64)
+            .push(None::<u64>);
+        assert_eq!(
+            params.to_json_values().expect("in range"),
+            serde_json::json!([0, 9_223_372_036_854_775_807_u64, null])
+        );
     }
 
     fn batch_from(params: QueryParameters) -> RecordBatch {
