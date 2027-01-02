@@ -48,7 +48,7 @@ winver = "1.0.0"
 dotenv = "0.15.0"
 regex = "1.10.6"
 # 1.50 adds TcpStream::set_zero_linger, which the connection-reset tests use.
-tokio = { version = "1.50.0", features = ["macros", "net", "time"] }
+tokio = { version = "1.50.0", features = ["macros", "net", "test-util", "time"] }
 wiremock = "0.6.5"
 
 # The lint standard from AGENTS.md. `cargo clippy` and rust-analyzer read it from
