@@ -21,6 +21,14 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a PING may go unacknowledged before the connection is treated as dead.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a TCP connection may take to open, and then how long its TLS handshake may take.
+///
+/// tonic sets no limit, so a connection to an address that no longer answers waits until
+/// the operating system gives up, about two minutes on Linux, and every query on the
+/// channel waits with it. The addresses a host name resolves to share the TCP limit, so it
+/// has to leave each of them time to send a lost packet again.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Returns the root certificates in the platform's native store as one PEM bundle.
 ///
 /// Certificates the store cannot load are skipped.
@@ -144,6 +152,7 @@ impl FlightChannelBuilder {
         // `keep_alive_while_idle` is the part that matters: without it tonic only pings
         // while an RPC is in flight, which is exactly when the flow is not idle.
         let mut endpoint = flight_endpoint(&self.url)?
+            .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(KEEP_ALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
@@ -160,7 +169,9 @@ impl FlightChannelBuilder {
             };
             // tonic verifies the server against the endpoint's host, which is also the
             // SNI name: no port or userinfo, and an IPv6 literal without its brackets.
-            let mut tls_config = ClientTlsConfig::new().ca_certificate(roots);
+            let mut tls_config = ClientTlsConfig::new()
+                .ca_certificate(roots)
+                .timeout(CONNECT_TIMEOUT);
             if let (Some(cert_path), Some(key_path)) =
                 (&self.client_cert_path, &self.client_key_path)
             {
@@ -280,6 +291,7 @@ pub(crate) fn ensure_crypto_provider() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_flight::{Empty, flight_service_client::FlightServiceClient};
 
     /// AWS documents this idle timeout for `PrivateLink` and NLB flows. A flow that goes
     /// quiet for longer is removed, and the next packet written to it draws a reset.
@@ -300,6 +312,65 @@ mod tests {
             KEEP_ALIVE_TIMEOUT < KEEP_ALIVE_INTERVAL,
             "a PING must be declared lost before the next one is due"
         );
+    }
+
+    /// Sends one request that nothing answers, and checks that it fails at the limit.
+    async fn assert_fails_at_the_connect_timeout(url: String, waiting: impl Future<Output = ()>) {
+        let channel = new_tls_flight_channel(&url).await.expect("a lazy channel");
+        let started = tokio::time::Instant::now();
+        let request = tokio::spawn(async move {
+            FlightServiceClient::new(channel)
+                .list_actions(Empty {})
+                .await
+        });
+        tokio::time::timeout(CONNECT_TIMEOUT, waiting)
+            .await
+            .expect("the client should get that far");
+
+        // From here the clock jumps to the next timer whenever the test only waits.
+        tokio::time::pause();
+        tokio::time::timeout(CONNECT_TIMEOUT + Duration::from_secs(1), request)
+            .await
+            .expect("the request should fail when the connect timeout ends, not wait on")
+            .expect("the request should not panic")
+            .expect_err("nothing answers the request");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= CONNECT_TIMEOUT, "failed after {elapsed:?}");
+    }
+
+    // Linux drops a new connection while the listener's queue is full, so the client sees
+    // what it sees from an address that no longer answers. Other systems refuse it or take it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_a_tcp_connection_nobody_answers_fails_at_the_connect_timeout() {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("a local address"))
+            .expect("bind a local port");
+        let listener = socket.listen(0).expect("listen");
+        let address = listener.local_addr().expect("the listener's address");
+        let _queued = std::net::TcpStream::connect(address).expect("fill the queue");
+
+        assert_fails_at_the_connect_timeout(format!("http://{address}"), async {}).await;
+    }
+
+    #[tokio::test]
+    async fn test_a_tls_handshake_nobody_answers_fails_at_the_connect_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let address = listener.local_addr().expect("the listener's address");
+
+        let mut connection = None;
+        let handshake_started = async {
+            let (stream, _) = listener.accept().await.expect("accept the connection");
+            stream
+                .peek(&mut [0])
+                .await
+                .expect("the client's first byte");
+            connection = Some(stream);
+        };
+        assert_fails_at_the_connect_timeout(format!("https://{address}"), handshake_started).await;
     }
 
     #[test]
