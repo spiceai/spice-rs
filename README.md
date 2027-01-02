@@ -318,7 +318,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 `NsqlRequest` takes the question plus `with_model()` (needed only when the Spicepod
 configures more than one compatible model), `with_datasets()` (a hint about what to
 sample for the model's context — it does not restrict which tables the generated query
-may reference), `with_sample_data()`, and `with_prompt_cache_key()`.
+may reference), `with_sample_data()` (off unless set; `false` is always sent, so
+runtimes before v2.0.0, which sample when the field is absent, do not sample either),
+and `with_prompt_cache_key()`.
 
 Rows in `data` are decoded from JSON, so they carry JSON's types rather than the Arrow
 types named in `schema`. When Arrow types matter, generate the query and run it yourself

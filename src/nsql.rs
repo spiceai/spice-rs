@@ -38,14 +38,6 @@ pub const NSQL_CONTEXT_MAX_LIMIT: usize = 100;
 /// Media type that makes the runtime generate SQL without executing it.
 pub(crate) const NSQL_SQL_MEDIA_TYPE: &str = "application/sql";
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's skip_serializing_if passes the field by reference"
-)]
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// A natural-language query against the runtime's `/v1/nsql` endpoint.
 ///
 /// Only the query text is required. The runtime needs an LLM model configured
@@ -78,8 +70,8 @@ pub struct NsqlRequest {
 
     /// Whether sample rows are included in the model's context. Improves
     /// generation on ambiguous schemas, at the cost of sending data values to
-    /// the model.
-    #[serde(skip_serializing_if = "is_false")]
+    /// the model. `false` is sent rather than omitted, because runtimes
+    /// before v2.0.0 read an absent field as `true`.
     pub sample_data_enabled: bool,
 
     /// A stable key forwarded to the model provider for prompt caching. Reuse
@@ -367,10 +359,10 @@ mod tests {
     }
 
     #[test]
-    fn test_query_only_request_omits_optional_fields() {
+    fn test_query_only_request_omits_unset_fields() {
         assert_eq!(
             body(&NsqlRequest::new("how many orders")),
-            serde_json::json!({"query": "how many orders"})
+            serde_json::json!({"query": "how many orders", "sample_data_enabled": false})
         );
     }
 
@@ -395,15 +387,15 @@ mod tests {
     }
 
     #[test]
-    fn test_defaults_omitted() {
-        // sample_data_enabled defaults to false server-side, so sending it
-        // adds nothing; an empty dataset list is a sampling hint of "all".
+    fn test_false_sampling_is_sent() {
+        // Runtimes before v2.0.0 read an absent sample_data_enabled as true,
+        // so false is sent; an empty dataset list is a sampling hint of "all".
         let request = NsqlRequest::new("how many orders")
             .with_datasets(Vec::<String>::new())
             .with_sample_data(false);
         assert_eq!(
             body(&request),
-            serde_json::json!({"query": "how many orders"})
+            serde_json::json!({"query": "how many orders", "sample_data_enabled": false})
         );
     }
 
